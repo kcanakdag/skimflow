@@ -11,6 +11,7 @@ include { MITOGENOME_ANNOTATION } from './modules/mitogenome_annotation.nf'
 include { MITO_GENES }            from './modules/mito_genes.nf'
 include { MARKER_EXTRACTION }     from './modules/markers.nf'
 include { PHYLOGENY }             from './modules/phylogeny.nf'
+include { USCO_GENES }            from './modules/usco_genes.nf'
 include { ASSEMBLY_STATS }        from './modules/summary_metrics.nf'
 include { SUMMARY_METRICS }       from './modules/summary_metrics.nf'
 include { REPORT }                from './modules/report.nf'
@@ -222,7 +223,17 @@ def parseDirectLong() {
     Channel.of(tuple(meta, [], lr))
 }
 
+// With --markers_dir, only the nuclear BUSCO tree is built from a finished
+// run (see USCO_FROM_RESULTS at the end of this file).
 workflow {
+    if (params.markers_dir) {
+        USCO_FROM_RESULTS()
+    } else {
+        SKIMFLOW()
+    }
+}
+
+workflow SKIMFLOW {
     // Mutual exclusion must be an explicit guard: an if/else if ladder would
     // silently pick the first branch and never reach a "both given" error.
     if (params.long_reads && (params.r1 || params.input))
@@ -296,12 +307,22 @@ workflow {
     ASSEMBLY_STATS(contigs_ch)
 
     // --- Phylogeny over the harvested per-gene FASTAs (nt + aa) ---
+    // The nuclear tree (usco) reuses the same steps on the complete
+    // single-copy BUSCO genes; --skip_usco leaves only the mitochondrial trees.
     if (params.skip_phylo) {
         phylo_summary_ch = Channel.empty()
         phylo_tree_ch    = Channel.empty()
     } else {
-        PHYLOGENY(MITO_GENES.out.nt, MITO_GENES.out.aa)
-        phylo_summary_ch = PHYLOGENY.out.summary
+        if (params.skip_usco) {
+            usco_aa_ch      = Channel.empty()
+            usco_summary_ch = Channel.empty()
+        } else {
+            USCO_GENES(MARKER_EXTRACTION.out.dir)
+            usco_aa_ch      = USCO_GENES.out.aa
+            usco_summary_ch = USCO_GENES.out.summary
+        }
+        PHYLOGENY(MITO_GENES.out.nt, MITO_GENES.out.aa, usco_aa_ch)
+        phylo_summary_ch = PHYLOGENY.out.summary.mix(usco_summary_ch)
         phylo_tree_ch    = PHYLOGENY.out.treeplot
     }
 
@@ -344,4 +365,33 @@ workflow {
         gene_summary_ch,
         extra_summaries_ch,
     )
+}
+
+// Nuclear BUSCO (USCO) tree from the BUSCO folders of a finished run, without
+// rerunning the assemblies:
+//   nextflow run . -profile gwdg \
+//       --markers_dir <run>/results/markers --outdir <new outdir> [--input <samplesheet>]
+// markers_dir holds <id>/<id>_busco/ per sample, as published by MARKERS.
+// With --input, the species_id column gives the tip labels.
+workflow USCO_FROM_RESULTS {
+    if (!params.markers_dir) {
+        error "Set --markers_dir to the markers/ folder of a skimflow run"
+    }
+    def species = [:]
+    if (params.input) {
+        def lines = file(params.input).readLines().findAll { it.trim() }
+        def head = lines[0].split(',', -1)*.trim()
+        def iId = head.indexOf('sample_id')
+        def iSp = head.indexOf('species_id')
+        lines.drop(1).each { l ->
+            def f = l.split(',', -1)*.trim()
+            if (iSp >= 0 && f.size() > iSp && f[iSp]) species[f[iId]] = f[iSp]
+        }
+    }
+    busco_ch = Channel
+        .fromPath("${params.markers_dir}/*/*_busco", type: 'dir')
+        .map { d -> tuple([id: d.parent.name, species: species[d.parent.name] ?: null], d) }
+
+    USCO_GENES(busco_ch)
+    PHYLOGENY(Channel.empty(), Channel.empty(), USCO_GENES.out.aa)
 }

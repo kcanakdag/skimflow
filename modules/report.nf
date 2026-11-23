@@ -48,6 +48,9 @@ custom_content:
     - phylogeny_nt_tree
     - phylogeny_aa
     - phylogeny_aa_tree
+    - usco_occupancy
+    - phylogeny_usco
+    - phylogeny_usco_tree
 EOF
 
     multiqc \\

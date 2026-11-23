@@ -14,6 +14,7 @@ From paired-end (or single-end) Illumina skim reads, skimflow produces:
 - **Mitogenome** with GetOrganelle, annotated with MitoZ and MITOS2
 - **Per-gene mitochondrial multi-FASTAs** harvested from each sample's MITOS2 annotation and pooled across all samples into one file per gene (e.g. `COX1.fasta` with every species' COX1), plus a gene-occupancy matrix for downstream phylogenetics
 - **Phylogenetic trees** with MAFFT + trimAl + IQ-TREE: each mito gene is aligned and trimmed, then concatenated into a partitioned supermatrix for a maximum-likelihood species tree (both nucleotide and amino-acid, plus optional per-gene trees)
+- **Nuclear BUSCO tree**: the complete single-copy BUSCO genes (USCOs) of all samples with enough nuclear data go through the same steps as an amino-acid supermatrix, giving a nuclear tree next to the mitochondrial ones
 - **BUSCO marker scores** against the chosen lineage
 - **Per-sample metrics table** (`summary/skimflow_metrics.csv`) joining read QC, genome size, assembly stats, mitogenome length, gene occupancy, and BUSCO into one row per sample
 - **One-page MultiQC HTML report** that summarises everything above
@@ -225,6 +226,11 @@ Common Nextflow-only overrides:
 | `--skip_phylo` | Skip the MAFFT/trimAl/IQ-TREE phylogeny stage. |
 | `--phylo_gene_trees false` | Build only the supermatrix tree, not the per-gene trees; default `true`. |
 | `--phylo_min_taxa_per_gene N` | Drop a gene aligned in fewer than N samples, default `4`. |
+| `--skip_usco` | Skip the nuclear BUSCO (USCO) tree. |
+| `--usco_min_genes N` | Leave samples with fewer than N complete single-copy BUSCO genes out of the nuclear tree, default `50`. |
+| `--usco_min_occupancy F` | Keep a BUSCO gene found in at least this fraction of the remaining samples, default `0.5`. |
+| `--usco_gene_trees` | Also build a tree per BUSCO gene, default `false`. |
+| `--markers_dir DIR` | Build only the nuclear tree from the `markers/` folder of a finished run. |
 | `--mafft_args STR` | MAFFT flags, default `--auto`. |
 | `--trimal_mode NAME` | trimAl method (`automated1`, `gappyout`, `strict`, ...), default `automated1`. |
 | `--iqtree_bootstrap N` | IQ-TREE UFBoot replicates, default `1000`. |
@@ -335,6 +341,24 @@ likelihood species tree is built with IQ-TREE (ModelFinder per partition,
 (13 PCG + 2 rRNA) and amino acid (13 PCG). Per-gene trees are also built unless
 `--phylo_gene_trees false`.
 
+A third tree uses nuclear genes: the complete single-copy BUSCO genes (USCOs)
+that the BUSCO step already found. Their protein sequences are pulled out of
+each sample's BUSCO folder. Samples with fewer than `--usco_min_genes` (default
+50) such genes are left out, because they add little but missing data; a gene
+is kept if it was found in at least `--usco_min_occupancy` (default 0.5) of the
+remaining samples. The kept genes run through MAFFT, trimAl and IQ-TREE as an
+amino-acid supermatrix (`phylogeny/usco/`). With genome skims of about 1x, few
+samples reach 50 complete genes, so expect this tree only from deeper data
+(roughly 3x and more). Disable it with `--skip_usco`.
+
+To add the nuclear tree to a run that has already finished, point
+`--markers_dir` at its `markers/` folder; only the tree is built:
+
+```bash
+nextflow run . -profile gwdg --markers_dir old_run/results/markers \
+    --input old_samplesheet.csv --outdir results_usco
+```
+
 The stage is fail-soft: any tree with fewer than four taxa is skipped rather
 than aborting the run, so small or low-coverage batches still complete. Open the
 resulting `.treefile` in FigTree or iTOL. Common overrides:
@@ -431,7 +455,8 @@ results/
 ├── mitogenome/<sample>/     GetOrganelle FASTA + log (short-read samples)
 ├── mitogenome_annotation/   MitoZ / MITOS2 annotation outputs + mitos2_refdata/ (shared)
 ├── genes/                   per-gene mito multi-FASTAs pooled across samples + occupancy matrix
-├── phylogeny/{nt,aa}/       per-gene alignments/trims, gene trees, supermatrix, species tree,
+├── usco/                    nuclear BUSCO genes per sample, per-gene protein FASTAs, occupancy
+├── phylogeny/{nt,aa,usco}/  per-gene alignments/trims, gene trees, supermatrix, species tree,
 │                            <type>.phylo_mqc.tsv + <type>_tree_mqc.html (report figure)
 ├── markers/<sample>/        BUSCO short_summary, full_table, details.tar.gz
 ├── summary/                 skimflow_metrics.csv (one row per sample, all stages)
@@ -547,7 +572,8 @@ sequence.
 
 ### Phylogeny output
 
-Under `results/phylogeny/`, one subtree per sequence type (`nt/` and `aa/`):
+Under `results/phylogeny/`, one subtree per sequence type (`nt/`, `aa/` and
+`usco/` for the nuclear BUSCO genes):
 
 - `<type>/alignments/<GENE>.aln.fasta` and `<type>/trimmed/<GENE>.trimmed.fasta`
   are the MAFFT alignment and trimAl-trimmed alignment for each gene.

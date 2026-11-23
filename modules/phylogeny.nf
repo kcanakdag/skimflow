@@ -8,6 +8,8 @@
 // trimmed alignments are concatenated into a partitioned supermatrix for one
 // species tree (IQ-TREE). Both sequence types run through the same path:
 //   nt -> 13 PCG + 2 rRNA (DNA)     aa -> 13 PCG (protein)
+// A third type, usco, carries the nuclear BUSCO single-copy genes (protein)
+// from USCO_GENES through the same steps; its per-gene trees are optional.
 //
 // Fail-soft like the rest of the pipeline: any single-gene or supermatrix tree
 // that cannot be built (too few taxa, tool error) is skipped with a note rather
@@ -143,9 +145,11 @@ process SUPER_TREE {
     container params.iqtree_container
     publishDir "${params.outdir}/phylogeny", mode: 'copy', saveAs: { fn -> "${seqtype}/${fn}" }
 
-    cpus 4
-    memory '8 GB'
-    time '6h'
+    // The nuclear (usco) supermatrix has hundreds of partitions, so ModelFinder
+    // needs far more time than for the 15 mitochondrial genes.
+    cpus   { seqtype == 'usco' ? 16 : 4 }
+    memory { seqtype == 'usco' ? 32.GB : 8.GB }
+    time   { seqtype == 'usco' ? 48.h : 6.h }
     errorStrategy 'ignore'
 
     input:
@@ -183,7 +187,7 @@ process SUPER_TREE {
 cat > ${seqtype}.phylo_mqc.tsv <<EOF
 # id: "phylogeny_${seqtype}"
 # section_name: "Phylogeny (${seqtype})"
-# description: "Supermatrix species tree from MAFFT + trimAl + IQ-TREE over harvested mito genes (${seqtype}). Drawn below; the .treefile is also published for FigTree/iTOL."
+# description: "Supermatrix species tree from MAFFT + trimAl + IQ-TREE over ${seqtype == 'usco' ? 'nuclear BUSCO single-copy genes (protein)' : 'harvested mito genes (' + seqtype + ')'}. Drawn below; the .treefile is also published for FigTree/iTOL."
 # plot_type: "table"
 Seq_type	Status	Taxa	Genes	Alignment_length
 ${seqtype}	\$status	\$ntax	\$ngenes	\$alnlen
@@ -226,19 +230,21 @@ workflow PHYLOGENY {
     take:
     nt_ch    // channel: MITO_GENES.out.nt  (per-gene nucleotide FASTAs)
     aa_ch    // channel: MITO_GENES.out.aa  (per-gene amino-acid FASTAs)
+    usco_ch  // channel: USCO_GENES.out.aa  (per-gene nuclear protein FASTAs), may be empty
 
     main:
     // Fan each per-gene FASTA out into (seqtype, gene_stem, file). baseName of
     // COX1.fasta / COX1.faa is 'COX1', which is the gene stem.
     nt_genes = nt_ch.flatten().map { f -> tuple('nt', f.baseName, f) }
     aa_genes = aa_ch.flatten().map { f -> tuple('aa', f.baseName, f) }
-    genes    = nt_genes.mix(aa_genes)
+    usco_genes = usco_ch.flatten().map { f -> tuple('usco', f.baseName, f) }
+    genes    = nt_genes.mix(aa_genes).mix(usco_genes)
 
     ALIGN(genes)
     TRIM(ALIGN.out.aln)
 
     if (params.phylo_gene_trees) {
-        GENE_TREE(TRIM.out.trimmed)
+        GENE_TREE(TRIM.out.trimmed.filter { st, g, f -> st != 'usco' || params.usco_gene_trees })
     }
 
     // Group trimmed alignments by sequence type -> one supermatrix per type.

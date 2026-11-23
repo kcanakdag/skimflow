@@ -273,7 +273,8 @@ def main():
     tips = layout(root)
 
     st = args.seqtype
-    seqlabel = {"nt": "nucleotide", "aa": "amino-acid"}.get(st, st)
+    seqlabel = {"nt": "nucleotide", "aa": "amino-acid",
+                "usco": "nuclear BUSCO genes, amino-acid"}.get(st, st)
     svg = render_svg(root, tips)
 
     if args.support_label.strip().lower() in ("", "none"):
