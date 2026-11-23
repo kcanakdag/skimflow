@@ -186,7 +186,7 @@ process SUPER_TREE {
 
 cat > ${seqtype}.phylo_mqc.tsv <<EOF
 # id: "phylogeny_${seqtype}"
-# section_name: "Phylogeny (${seqtype})"
+# section_name: "Phylogeny: ${seqtype == 'usco' ? 'nuclear BUSCO genes' : (seqtype == 'nt' ? 'mitochondrial genes, nucleotide' : 'mitochondrial genes, amino acid')}"
 # description: "Supermatrix species tree from MAFFT + trimAl + IQ-TREE over ${seqtype == 'usco' ? 'nuclear BUSCO single-copy genes (protein)' : 'harvested mito genes (' + seqtype + ')'}. Drawn below; the .treefile is also published for FigTree/iTOL."
 # plot_type: "table"
 Seq_type	Status	Taxa	Genes	Alignment_length
@@ -243,9 +243,9 @@ workflow PHYLOGENY {
     ALIGN(genes)
     TRIM(ALIGN.out.aln)
 
-    if (params.phylo_gene_trees) {
-        GENE_TREE(TRIM.out.trimmed.filter { st, g, f -> st != 'usco' || params.usco_gene_trees })
-    }
+    // phylo_gene_trees switches the mitochondrial gene trees, usco_gene_trees the BUSCO ones.
+    GENE_TREE(TRIM.out.trimmed.filter { st, g, f ->
+        st == 'usco' ? params.usco_gene_trees : params.phylo_gene_trees })
 
     // Group trimmed alignments by sequence type -> one supermatrix per type.
     concat_in = TRIM.out.trimmed.map { st, g, f -> tuple(st, f) }.groupTuple()

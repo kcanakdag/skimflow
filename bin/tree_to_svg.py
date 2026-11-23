@@ -252,7 +252,7 @@ def _fmt(v):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--treefile", required=True)
-    ap.add_argument("--seqtype", required=True, help="nt or aa")
+    ap.add_argument("--seqtype", required=True, help="nt, aa or usco")
     ap.add_argument("--out", required=True, help="output <seqtype>_tree_mqc.html")
     ap.add_argument(
         "--support-label",
@@ -275,6 +275,9 @@ def main():
     st = args.seqtype
     seqlabel = {"nt": "nucleotide", "aa": "amino-acid",
                 "usco": "nuclear BUSCO genes, amino-acid"}.get(st, st)
+    plain = {"nt": "mitochondrial genes, nucleotide",
+             "aa": "mitochondrial genes, amino acid",
+             "usco": "nuclear BUSCO genes"}.get(st, st)
     svg = render_svg(root, tips)
 
     if args.support_label.strip().lower() in ("", "none"):
@@ -287,13 +290,13 @@ def main():
     header = (
         "<!--\n"
         "id: 'phylogeny_%s_tree'\n"
-        "section_name: 'Phylogeny tree (%s)'\n"
+        "section_name: 'Phylogeny tree: %s'\n"
         "description: 'Unrooted maximum-likelihood species tree (no outgroup) "
         "from the concatenated %s (%s) supermatrix (IQ-TREE, model-selected). "
         "It is drawn from the arbitrary basal node IQ-TREE writes, so the order "
         "at the base carries no rooting information. Branch lengths are "
         "substitutions/site; %s. %d taxa.'\n"
-        "-->\n" % (st, st, st, seqlabel, support_txt, len(tips))
+        "-->\n" % (st, plain, st, seqlabel, support_txt, len(tips))
     )
     with open(args.out, "w") as fh:
         fh.write(header)

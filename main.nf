@@ -372,25 +372,33 @@ workflow SKIMFLOW {
 //   nextflow run . -profile gwdg \
 //       --markers_dir <run>/results/markers --outdir <new outdir> [--input <samplesheet>]
 // markers_dir holds <id>/<id>_busco/ per sample, as published by MARKERS.
-// With --input, the species_id column gives the tip labels.
+// With --input, only the samples in the sheet are used, labelled by species_id.
 workflow USCO_FROM_RESULTS {
     if (!params.markers_dir) {
         error "Set --markers_dir to the markers/ folder of a skimflow run"
     }
-    def species = [:]
+    def mdir = file(params.markers_dir)
+    if (!mdir.isDirectory()) {
+        error "--markers_dir ${params.markers_dir} is not a directory"
+    }
+    // With --input, only the sheet's samples are used and species_id gives the labels.
+    def species = null
     if (params.input) {
-        def lines = file(params.input).readLines().findAll { it.trim() }
-        def head = lines[0].split(',', -1)*.trim()
-        def iId = head.indexOf('sample_id')
-        def iSp = head.indexOf('species_id')
-        lines.drop(1).each { l ->
-            def f = l.split(',', -1)*.trim()
-            if (iSp >= 0 && f.size() > iSp && f[iSp]) species[f[iId]] = f[iSp]
+        def rows = file(params.input, checkIfExists: true).splitCsv(header: true, strip: true)
+        if (!rows || !rows[0].containsKey('sample_id')) {
+            error "--input ${params.input} has no sample_id column"
+        }
+        species = rows.collectEntries { r -> [(r.sample_id): r.species_id ?: null] }
+        def missing = species.keySet().findAll { id -> !file("${mdir}/${id}/${id}_busco").isDirectory() }
+        if (missing) {
+            log.warn "No BUSCO folder under ${mdir} for: ${missing.sort().join(', ')}"
         }
     }
     busco_ch = Channel
-        .fromPath("${params.markers_dir}/*/*_busco", type: 'dir')
-        .map { d -> tuple([id: d.parent.name, species: species[d.parent.name] ?: null], d) }
+        .fromPath("${mdir}/*/*_busco", type: 'dir')
+        .filter { d -> d.name == "${d.parent.name}_busco" && (species == null || species.containsKey(d.parent.name)) }
+        .ifEmpty { error "No <id>/<id>_busco folders under ${mdir}${species != null ? ' for the samples in --input' : ''}; point --markers_dir at the markers/ folder of a skimflow run" }
+        .map { d -> tuple([id: d.parent.name, species: species?.get(d.parent.name)], d) }
 
     USCO_GENES(busco_ch)
     PHYLOGENY(Channel.empty(), Channel.empty(), USCO_GENES.out.aa)

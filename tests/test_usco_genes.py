@@ -101,7 +101,7 @@ class TestAggregate(unittest.TestCase):
         self.assertIn(['E', 'Sp_e', '1', 'no', '0'], rows)
         self.assertIn(['D', 'Sp_d', '5', 'yes', '5'], rows)
 
-    def test_duplicate_labels_use_sample_id(self):
+    def test_duplicate_labels_get_sample_id_suffix(self):
         d = tempfile.mkdtemp()
         ind = os.path.join(d, 'in')
         os.makedirs(ind)
@@ -110,7 +110,47 @@ class TestAggregate(unittest.TestCase):
         out = os.path.join(d, 'out')
         _run('aggregate', '--in-dir', ind, '--outdir', out, '--min-genes', '1')
         recs = _read_fasta(os.path.join(out, 'usco', 'BUSCO_g1.faa'))
-        self.assertEqual(sorted(recs), ['X1', 'X2', 'Y', 'Z'])
+        self.assertEqual(sorted(recs), ['Same__X1', 'Same__X2', 'Y', 'Z'])
+
+    def test_dropped_duplicate_does_not_rename_partner(self):
+        d = tempfile.mkdtemp()
+        ind = os.path.join(d, 'in')
+        os.makedirs(ind)
+        genes = ['g1', 'g2']
+        self._sample(ind, 'X1', 'Same', genes)
+        self._sample(ind, 'X2', 'Same', ['g1'])                  # dropped
+        for sid in ('Y', 'Z', 'W'):
+            self._sample(ind, sid, sid, genes)
+        out = os.path.join(d, 'out')
+        _run('aggregate', '--in-dir', ind, '--outdir', out, '--min-genes', '2')
+        recs = _read_fasta(os.path.join(out, 'usco', 'BUSCO_g1.faa'))
+        self.assertEqual(sorted(recs), ['Same', 'W', 'Y', 'Z'])
+
+    def test_occupancy_has_no_float_rounding(self):
+        d = tempfile.mkdtemp()
+        ind = os.path.join(d, 'in')
+        os.makedirs(ind)
+        # 100 samples, g1 in exactly 55: kept with --min-occupancy 0.55
+        for i in range(100):
+            self._sample(ind, 'S%03d' % i, 'S%03d' % i, ['g0'] + (['g1'] if i < 55 else []))
+        out = os.path.join(d, 'out')
+        _run('aggregate', '--in-dir', ind, '--outdir', out, '--min-genes', '1',
+             '--min-occupancy', '0.55')
+        self.assertIn('BUSCO_g1.faa', os.listdir(os.path.join(out, 'usco')))
+
+    def test_sample_without_kept_genes_is_not_in_tree(self):
+        d = tempfile.mkdtemp()
+        ind = os.path.join(d, 'in')
+        os.makedirs(ind)
+        for sid in ('A', 'B', 'C', 'D'):
+            self._sample(ind, sid, sid, ['g1', 'g2'])
+        self._sample(ind, 'E', 'E', ['h1', 'h2'])                # shares no gene
+        out = os.path.join(d, 'out')
+        _run('aggregate', '--in-dir', ind, '--outdir', out, '--min-genes', '2')
+        with open(os.path.join(out, 'usco_occupancy.tsv')) as fh:
+            rows = [l.rstrip('\n').split('\t') for l in fh][1:]
+        self.assertIn(['E', 'E', '2', 'no', '0'], rows)
+        self.assertIn(['A', 'A', '2', 'yes', '2'], rows)
 
     def test_too_few_samples_gives_no_genes(self):
         d = tempfile.mkdtemp()

@@ -39,6 +39,11 @@
 # Run options:
 #   -l, --gurobi-lic PATH      Path to Gurobi WLS licence. Default: ~/gurobi.lic
 #   --skip-respect             Do not run RESPECT; no Gurobi licence is needed.
+#   --skip-usco                Do not build the nuclear BUSCO tree.
+#   --markers-dir PATH         Build only the nuclear BUSCO tree from the markers/
+#                              folder of a finished run. With --input, only the
+#                              sheet's samples are used (species_id = labels).
+#                              No RESPECT, so no licence or image is needed.
 #   --kraken2-db PATH          kraken2 DB directory for short-read decontam (optional).
 #   --mitos2-refdir PATH       Pre-downloaded MITOS2 reference data directory (optional).
 #   -p, --partition NAME       SLURM partition. Default: scc-cpu
@@ -91,6 +96,8 @@ MITOS2_REFDIR="${MITOS2_REFDIR:-}"
 ACCOUNT="${GWDG_ACCOUNT:-}"
 GUROBI_LIC="${GUROBI_LIC:-$HOME/gurobi.lic}"
 SKIP_RESPECT="${SKIP_RESPECT:-false}"
+SKIP_USCO=false
+MARKERS_DIR=""
 PARTITION="${GWDG_PARTITION:-scc-cpu}"
 # `-` (not `:-`): an explicitly empty GWDG_CLUSTER_OPTS disables the constraint.
 GWDG_CLUSTER_OPTS="${GWDG_CLUSTER_OPTS-"--constraint=inet"}"
@@ -166,6 +173,8 @@ while [[ $# -gt 0 ]]; do
         --long-reads)          LONG_READS="$2";  shift 2 ;;
         --lr-type)             LR_TYPE="$2";     shift 2 ;;
         --skip-respect)        SKIP_RESPECT=true; shift ;;
+        --skip-usco)           SKIP_USCO=true;   shift ;;
+        --markers-dir)         MARKERS_DIR="$2"; shift 2 ;;
         --kraken2-db)          KRAKEN2_DB="$2";  shift 2 ;;
         --mitos2-refdir)       MITOS2_REFDIR="$2"; shift 2 ;;
         -i|--input)            INPUT="$2";       shift 2 ;;
@@ -194,13 +203,18 @@ done
 [[ -n "$R1" && -n "$INPUT" ]] && \
     die "--r1/--r2 is single-sample direct mode; do not combine with --input"
 [[ -n "$R2" && -z "$R1" ]] && die "--r2 requires --r1"
+if [[ -n "$MARKERS_DIR" ]]; then
+    [[ -n "$R1" || -n "$LONG_READS" ]] && die "--markers-dir builds only the nuclear tree; do not combine with --r1 or --long-reads"
+    [[ -d "$MARKERS_DIR" ]] || die "markers dir not found: $MARKERS_DIR"
+    MARKERS_DIR="$(abs_path "$MARKERS_DIR")"
+fi
 
 if [[ -n "$R1" ]]; then
     [[ -f "$R1" ]] || die "R1 not found: $R1"
     [[ -z "$R2" || -f "$R2" ]] || die "R2 not found: $R2"
 elif [[ -n "$LONG_READS" ]]; then
     [[ -f "$LONG_READS" ]] || die "long reads not found: $LONG_READS"
-elif [[ -z "$INPUT" ]]; then
+elif [[ -z "$INPUT" && -z "$MARKERS_DIR" ]]; then
     INPUT="${REPO_DIR}/assets/samplesheet_test.csv"
 fi
 [[ -z "$INPUT" || -f "$INPUT" ]] || die "samplesheet not found: $INPUT"
@@ -208,7 +222,9 @@ fi
 [[ -z "$MITOS2_REFDIR" || -d "$MITOS2_REFDIR" ]] || die "MITOS2 refdir not found: $MITOS2_REFDIR"
 
 HAS_SHORT_SAMPLES=false
-if [[ -n "$R1" ]]; then
+if [[ -n "$MARKERS_DIR" ]]; then
+    :   # tree only: no reads, no RESPECT
+elif [[ -n "$R1" ]]; then
     HAS_SHORT_SAMPLES=true
 elif [[ -n "$INPUT" ]] && samplesheet_has_short_reads "$INPUT"; then
     HAS_SHORT_SAMPLES=true
@@ -368,6 +384,8 @@ echo
 
 NF_ARGS=( -profile gwdg --respect_container "$RESPECT_SIF" )
 [[ "$SKIP_RESPECT" == true ]] && NF_ARGS+=( --skip_respect true )
+[[ "$SKIP_USCO" == true ]] && NF_ARGS+=( --skip_usco true )
+[[ -n "$MARKERS_DIR" ]] && NF_ARGS+=( --markers_dir "$MARKERS_DIR" )
 [[ -n "$KRAKEN2_DB" ]] && NF_ARGS+=( --kraken2_db "$KRAKEN2_DB" )
 [[ -n "$MITO_SEED" ]] && NF_ARGS+=( --mito_seed "$MITO_SEED" )
 [[ -n "$MITO_SEED_LIB" ]] && NF_ARGS+=( --mito_seed_library "$MITO_SEED_LIB" )
@@ -384,7 +402,7 @@ elif [[ -n "$LONG_READS" ]]; then
     [[ -n "$SAMPLE_ID" ]]     && NF_ARGS+=( --sample_id "$SAMPLE_ID" )
     [[ -n "$SPECIES" ]]       && NF_ARGS+=( --species "$SPECIES" )
     [[ -n "$EXPECTED_SIZE" ]] && NF_ARGS+=( --expected_size "$EXPECTED_SIZE" )
-else
+elif [[ -n "$INPUT" ]]; then
     NF_ARGS+=( --input "$INPUT" )
 fi
 

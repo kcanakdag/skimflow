@@ -1,6 +1,6 @@
 # skimflow
 
-Nextflow pipeline that turns genome skims (Illumina short reads, optionally long reads) into a RESPECT genome size/coverage estimate, MEGAHIT/Flye assemblies, annotated mitogenomes, BUSCO scores, mitochondrial phylogenies and a MultiQC report. Built for animal biodiversity work in the Bleidorn group, University of Göttingen.
+Nextflow pipeline that turns genome skims (Illumina short reads, optionally long reads) into a RESPECT genome size/coverage estimate, MEGAHIT/Flye assemblies, annotated mitogenomes, BUSCO scores, mitochondrial and nuclear phylogenies and a MultiQC report. Built for animal biodiversity work in the Bleidorn group, University of Göttingen.
 
 A step-by-step overview of the workflow graph, tools and containers is in [PIPELINE.txt](PIPELINE.txt).
 
@@ -14,7 +14,7 @@ From paired-end (or single-end) Illumina skim reads, skimflow produces:
 - **Mitogenome** with GetOrganelle, annotated with MitoZ and MITOS2
 - **Per-gene mitochondrial multi-FASTAs** harvested from each sample's MITOS2 annotation and pooled across all samples into one file per gene (e.g. `COX1.fasta` with every species' COX1), plus a gene-occupancy matrix for downstream phylogenetics
 - **Phylogenetic trees** with MAFFT + trimAl + IQ-TREE: each mito gene is aligned and trimmed, then concatenated into a partitioned supermatrix for a maximum-likelihood species tree (both nucleotide and amino-acid, plus optional per-gene trees)
-- **Nuclear BUSCO tree**: the complete single-copy BUSCO genes (USCOs) of all samples with enough nuclear data go through the same steps as an amino-acid supermatrix, giving a nuclear tree next to the mitochondrial ones
+- **Nuclear BUSCO tree**: the complete single-copy BUSCO genes (USCOs) of samples with enough nuclear data are aligned, trimmed and joined into a protein supermatrix, giving a nuclear tree next to the mitochondrial ones
 - **BUSCO marker scores** against the chosen lineage
 - **Per-sample metrics table** (`summary/skimflow_metrics.csv`) joining read QC, genome size, assembly stats, mitogenome length, gene occupancy, and BUSCO into one row per sample
 - **One-page MultiQC HTML report** that summarises everything above
@@ -224,13 +224,13 @@ Common Nextflow-only overrides:
 | `--filtlong_keep_percent N` | Filtlong retained-read percentage, default `90`. |
 | `--megahit_preset NAME` | MEGAHIT preset, default `meta-sensitive`. |
 | `--skip_phylo` | Skip the MAFFT/trimAl/IQ-TREE phylogeny stage. |
-| `--phylo_gene_trees false` | Build only the supermatrix tree, not the per-gene trees; default `true`. |
+| `--phylo_gene_trees false` | Build only the mitochondrial supermatrix trees, not the per-gene trees; default `true`. |
 | `--phylo_min_taxa_per_gene N` | Drop a gene aligned in fewer than N samples, default `4`. |
 | `--skip_usco` | Skip the nuclear BUSCO (USCO) tree. |
 | `--usco_min_genes N` | Leave samples with fewer than N complete single-copy BUSCO genes out of the nuclear tree, default `50`. |
-| `--usco_min_occupancy F` | Keep a BUSCO gene found in at least this fraction of the remaining samples, default `0.5`. |
-| `--usco_gene_trees` | Also build a tree per BUSCO gene, default `false`. |
-| `--markers_dir DIR` | Build only the nuclear tree from the `markers/` folder of a finished run. |
+| `--usco_min_occupancy F` | Keep a BUSCO gene found in at least this fraction of the remaining samples (and in at least `--phylo_min_taxa_per_gene` of them), default `0.5`. |
+| `--usco_gene_trees` | Also build a tree per BUSCO gene, default `false` (independent of `--phylo_gene_trees`). |
+| `--markers_dir DIR` | Build only the nuclear tree from the `markers/` folder of a finished run; with `--input`, only the sheet's samples. |
 | `--mafft_args STR` | MAFFT flags, default `--auto`. |
 | `--trimal_mode NAME` | trimAl method (`automated1`, `gappyout`, `strict`, ...), default `automated1`. |
 | `--iqtree_bootstrap N` | IQ-TREE UFBoot replicates, default `1000`. |
@@ -344,9 +344,10 @@ likelihood species tree is built with IQ-TREE (ModelFinder per partition,
 A third tree uses nuclear genes: the complete single-copy BUSCO genes (USCOs)
 that the BUSCO step already found. Their protein sequences are pulled out of
 each sample's BUSCO folder. Samples with fewer than `--usco_min_genes` (default
-50) such genes are left out, because they add little but missing data; a gene
-is kept if it was found in at least `--usco_min_occupancy` (default 0.5) of the
-remaining samples. The kept genes run through MAFFT, trimAl and IQ-TREE as an
+50) such genes are left out: they would add mostly gaps to the supermatrix. A
+gene is kept if it was found in at least `--usco_min_occupancy` (default 0.5)
+of the remaining samples, and in at least `--phylo_min_taxa_per_gene` (default
+4) of them. The kept genes run through MAFFT, trimAl and IQ-TREE as an
 amino-acid supermatrix (`phylogeny/usco/`). With genome skims of about 1x, few
 samples reach 50 complete genes, so expect this tree only from deeper data
 (roughly 3x and more). Disable it with `--skip_usco`.
@@ -458,7 +459,7 @@ results/
 ├── usco/                    nuclear BUSCO genes per sample, per-gene protein FASTAs, occupancy
 ├── phylogeny/{nt,aa,usco}/  per-gene alignments/trims, gene trees, supermatrix, species tree,
 │                            <type>.phylo_mqc.tsv + <type>_tree_mqc.html (report figure)
-├── markers/<sample>/        BUSCO short_summary, full_table, details.tar.gz
+├── markers/<sample>/<sample>_busco/  BUSCO short_summary, run_<lineage>/full_table.tsv, details.tar.gz
 ├── summary/                 skimflow_metrics.csv (one row per sample, all stages)
 ├── report/                  multiqc_report.html + multiqc_report_data/
 ├── pipeline_report.html     Nextflow execution report (resources per task)
@@ -617,7 +618,7 @@ section.
 | Mitogenome annotation | MitoZ / MITOS2 |
 | Per-gene mito harvest | MITOS2-annotation parser (bundled scripts) |
 | Alignment + trimming | MAFFT + trimAl |
-| Phylogenetics | IQ-TREE (supermatrix + per-gene, nt + aa) |
+| Phylogenetics | IQ-TREE (supermatrix + per-gene; mito nt + aa, nuclear BUSCO aa) |
 | Markers | BUSCO |
 | Report | MultiQC |
 
@@ -643,14 +644,16 @@ The original brief named a slightly different tool set. The changes:
 ### Limitations
 
 - `MARKERS` runs BUSCO 6.0.0 in genome mode against `metazoa_odb10` (OrthoDB
-  v10, created 2024-01-08, 954 BUSCOs) as an assembly-completeness QC.
+  v10, created 2024-01-08, 954 BUSCOs) as an assembly-completeness QC; its
+  complete single-copy genes also feed the nuclear tree.
   `--busco_lineage lophotrochozoa_odb12` is available for an annelid-focused
   set; use one lineage for every sample in a comparison.
 - Per-BUSCO sequences and the hmmer/miniprot output are packed into
   `results/markers/<id>/<id>_busco/run_<lineage>/details.tar.gz` (about 1,500
   small files per sample would otherwise count against HPC file-count quotas).
-  They are not used in the phylogeny, which is built from mitochondrial genes
-  only.
+  The complete single-copy protein sequences in it feed the nuclear BUSCO tree
+  (`phylogeny/usco/`), so keep it if you want to rebuild that tree with
+  `--markers_dir`.
 - Nuclear rDNA (18S/28S) extraction and BLAST+ searches are not implemented.
 - Trees are unrooted.
 - Without a close `mito_seed`, GetOrganelle's default seeds can miss the

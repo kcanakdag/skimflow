@@ -66,7 +66,8 @@ workflow USCO_GENES {
 
     main:
     USCO_HARVEST(busco_dir_ch)
-    USCO_AGGREGATE(USCO_HARVEST.out.seqs.collect().ifEmpty([]))
+    // Sorted so the input hash, and with it -resume, does not depend on task order.
+    USCO_AGGREGATE(USCO_HARVEST.out.seqs.collect(sort: { f -> f.name }).ifEmpty([]))
 
     emit:
     aa      = USCO_AGGREGATE.out.aa

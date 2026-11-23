@@ -20,6 +20,7 @@ Standard library only, so it runs in a plain python image.
 import argparse
 import glob
 import math
+from fractions import Fraction
 import os
 import re
 import sys
@@ -123,15 +124,20 @@ def cmd_aggregate(args):
         label, genes = load_sample(f)
         samples.append((sid, label or sid, genes))
 
-    # Two samples with the same species label would give duplicate tips.
+    # Two kept samples with the same species label would give duplicate tips;
+    # rename them label__sample_id, as the mitochondrial trees do.
     seen = {}
-    for _sid, label, _g in samples:
-        seen[label] = seen.get(label, 0) + 1
-    samples = [(sid, sid if seen[label] > 1 else label, g) for sid, label, g in samples]
+    for _sid, label, g in samples:
+        if len(g) >= args.min_genes:
+            seen[label] = seen.get(label, 0) + 1
+    samples = [(sid, '%s__%s' % (label, sid) if seen.get(label, 0) > 1 else label, g)
+               for sid, label, g in samples]
 
     kept = [s for s in samples if len(s[2]) >= args.min_genes]
     n_kept = len(kept)
-    need = max(args.min_taxa, int(math.ceil(args.min_occupancy * n_kept)))
+    # Fraction(str(x)) avoids float rounding (0.55 * 100 = 55.000...01 -> 56).
+    need = max(args.min_taxa,
+               int(math.ceil(Fraction(str(args.min_occupancy)) * n_kept)))
 
     count = {}
     for _sid, _label, genes in kept:
@@ -147,14 +153,18 @@ def cmd_aggregate(args):
                 if g in genes:
                     fh.write('>%s\n%s\n' % (label, genes[g]))
 
+    # A sample is in the tree only if at least one of its genes was kept.
+    used_set = set(used)
+
+    def n_used_of(genes):
+        return len(used_set & set(genes)) if len(genes) >= args.min_genes else 0
+
     with open(os.path.join(args.outdir, 'usco_occupancy.tsv'), 'w') as fh:
         fh.write('sample\tlabel\tcomplete_single_copy\tin_tree\tgenes_in_tree\n')
-        used_set = set(used)
         for sid, label, genes in samples:
-            in_tree = len(genes) >= args.min_genes
-            n_used = len(used_set & set(genes)) if in_tree else 0
+            n_used = n_used_of(genes)
             fh.write('%s\t%s\t%d\t%s\t%d\n' % (sid, label, len(genes),
-                                                'yes' if in_tree else 'no', n_used))
+                                                'yes' if n_used else 'no', n_used))
 
     with open(os.path.join(args.outdir, 'usco_occupancy_mqc.tsv'), 'w') as fh:
         fh.write('# id: "usco_occupancy"\n'
@@ -165,11 +175,10 @@ def cmd_aggregate(args):
                  'dropped. %d genes kept."\n'
                  '# plot_type: "table"\n' % (args.min_genes, need, len(used)))
         fh.write('Sample\tComplete_single_copy\tIn_tree\tGenes_in_tree\n')
-        used_set = set(used)
         for sid, _label, genes in samples:
-            in_tree = len(genes) >= args.min_genes
-            fh.write('%s\t%d\t%s\t%d\n' % (sid, len(genes), 'yes' if in_tree else 'no',
-                                           len(used_set & set(genes)) if in_tree else 0))
+            n_used = n_used_of(genes)
+            fh.write('%s\t%d\t%s\t%d\n' % (sid, len(genes), 'yes' if n_used else 'no',
+                                           n_used))
 
     sys.stderr.write('[usco aggregate] %d of %d samples kept (>= %d genes); '
                      '%d genes in >= %d samples\n'
