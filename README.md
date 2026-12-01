@@ -1,418 +1,370 @@
 # skimflow
 
-Nextflow pipeline that turns genome skims (Illumina short reads, optionally long reads) into a RESPECT genome size/coverage estimate, MEGAHIT/Flye assemblies, annotated mitogenomes, BUSCO scores, mitochondrial and nuclear phylogenies and a MultiQC report. Built for animal biodiversity work in the Bleidorn group, University of Göttingen.
+skimflow is a Nextflow pipeline for genome skims. You give it low-coverage Illumina reads, or long reads, and it assembles the mitogenome, annotates it, builds trees and tells you how good the data were. It was built for animal biodiversity work in the Bleidorn group at the University of Göttingen.
 
-A step-by-step overview of the workflow graph, tools and containers is in [PIPELINE.txt](PIPELINE.txt).
+[PIPELINE.txt](PIPELINE.txt) walks through the workflow graph, tools and containers step by step.
 
-## What it does
+## What you get
 
-From paired-end (or single-end) Illumina skim reads, skimflow produces:
+For each sample, skimflow:
 
-- **Adapter/quality trimming** with fastp (QC reports published; trimmed FASTQs kept only with `--save_trimmed_reads`)
-- **Genome size + coverage estimate** with RESPECT (a per-sample data-quality indicator in the report; it does not gate downstream steps)
-- **De novo assembly** with MEGAHIT (short reads) or Flye (long reads)
-- **Mitogenome** with GetOrganelle, annotated with MitoZ and MITOS2
-- **Per-gene mitochondrial multi-FASTAs** harvested from each sample's MITOS2 annotation and pooled across all samples into one file per gene (e.g. `COX1.fasta` with every species' COX1), plus a gene-occupancy matrix for downstream phylogenetics
-- **Phylogenetic trees** with MAFFT + trimAl + IQ-TREE: each mito gene is aligned and trimmed, then concatenated into a partitioned supermatrix for a maximum-likelihood species tree (both nucleotide and amino-acid, plus optional per-gene trees)
-- **Nuclear BUSCO tree**: the complete single-copy BUSCO genes (USCOs) of samples with enough nuclear data are aligned, trimmed and joined into a protein supermatrix, giving a nuclear tree next to the mitochondrial ones
-- **BUSCO marker scores** against the chosen lineage
-- **Per-sample metrics table** (`summary/skimflow_metrics.csv`) joining read QC, genome size, assembly stats, mitogenome length, gene occupancy, and BUSCO into one row per sample
-- **One-page MultiQC HTML report** that summarises everything above
+- trims the reads with fastp and keeps its QC reports;
+- estimates genome size and sequencing coverage with RESPECT;
+- assembles the reads with MEGAHIT, or with Flye for long reads;
+- assembles the mitogenome with GetOrganelle and annotates it with MitoZ and MITOS2;
+- scores the assembly with BUSCO.
+
+Across all samples, it:
+
+- pools each mitochondrial gene into one FASTA file, so `COX1.fasta` holds the COX1 of every sample;
+- builds mitochondrial trees from those genes with MAFFT, trimAl and IQ-TREE;
+- builds a nuclear tree from the single-copy BUSCO genes, when the data are deep enough;
+- writes one metrics table with a row per sample (`summary/skimflow_metrics.csv`);
+- collects everything into a one-page MultiQC report.
+
+The RESPECT estimate is a quality indicator in the report. A poor estimate does not stop the later steps.
 
 ## Quick start
 
-### Local
+### On your own machine
 
 ```bash
-# 1. one-time setup
+# 1. build the RESPECT container and fetch the test reads (once)
 podman build -t local/respect:0.2 -f containers/respect/Containerfile containers/respect
-./scripts/fetch_test_data.sh --manifest assets/test_manifest.tsv   # 5 annelid skims (test profile)
+./scripts/fetch_test_data.sh --manifest assets/test_manifest.tsv
 
 # 2. get a free academic Gurobi WLS licence from https://www.gurobi.com/academia/
-#    and save it to ~/gurobi.lic
+#    and save it as ~/gurobi.lic
 
 # 3. run
 nextflow run . -profile test,podman
 ```
 
-Other engines: `-profile test,docker` or `-profile test,apptainer`.
+Docker and Apptainer work the same way: `-profile test,docker` or `-profile test,apptainer`.
 
-The `test` profile runs five annelid skims subsampled from ENA
-(`assets/test_manifest.tsv`). For a quicker one-sample check, `-profile smoke,podman`
-runs a subsampled fish skim (DRR148567, fetched by `./scripts/fetch_test_data.sh`
-with no arguments) with the Chordata clade and genetic code 2.
+The `test` profile runs five annelid skims subsampled from ENA (`assets/test_manifest.tsv`). For a faster check with one sample, use `-profile smoke,podman`. It runs a subsampled fish skim (DRR148567), which `./scripts/fetch_test_data.sh` downloads when called with no arguments. The smoke profile also switches MitoZ to the Chordata clade and genetic code 2.
 
-### GWDG HPC (Göttingen)
+### On the GWDG cluster
 
-Run these commands in an SSH session on GWDG. The launcher uses the `gwdg`
-profile (Slurm + Apptainer). FASTQ and CSV paths must point to files that are
-visible on the cluster; absolute paths are safest for the one-liner.
+Log in to GWDG first. SCC users use `glogin-p3`. NHR users use `glogin` for standard96, or `glogin-p2` for standard96s.
 
 ```bash
 ssh u<youruser>@glogin-p3.hpc.gwdg.de
-# NHR standard96: ssh u<youruser>@glogin.hpc.gwdg.de
-# NHR standard96s: ssh u<youruser>@glogin-p2.hpc.gwdg.de
 ```
 
-Before the first run, save your Gurobi WLS licence (free academic licence from
-https://www.gurobi.com/academia/) as `~/gurobi.lic` and lock down its
-permissions:
+RESPECT needs your Gurobi licence. Save it as `~/gurobi.lic` and make it private:
 
 ```bash
 chmod 600 ~/gurobi.lic
 ```
 
-The `gwdg` profile runs every step through Apptainer and binds this file into
-the RESPECT container at `/opt/gurobi/gurobi.lic` automatically; the licence is
-never copied into the image. If your licence lives elsewhere, pass
-`--gurobi-lic /path/to/gurobi.lic` or set `GUROBI_LIC` in `.env`. Runs without
-RESPECT (`--skip-respect`, or any long-read-only run) need no licence.
+The pipeline mounts the licence into the RESPECT container at run time and never copies it into the image. If your licence is somewhere else, pass `--gurobi-lic /path/to/gurobi.lic`. Runs with `--skip-respect` need no licence, and neither do long-read runs.
 
-The one-liner clones or updates the repo on GWDG, then starts the run.
+The fastest start is a one-liner. It clones or updates the repo in your home directory, then starts the run. Use absolute paths for your FASTQ and CSV files so the cluster can find them.
 
-**Single sample (no CSV needed):**
+One sample, no samplesheet:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kcanakdag/skimflow/main/bootstrap_gwdg.sh \
     | bash -s -- --r1 /path/to/sample_R1.fastq.gz --r2 /path/to/sample_R2.fastq.gz
 ```
 
-`sample_id` is derived from the R1 filename (e.g. `Pmisa_R1.fastq.gz` becomes `Pmisa`); override with `--sample-id`. Drop `--r2` for single-end.
+The sample name comes from the R1 file name, so `Pmisa_R1.fastq.gz` becomes `Pmisa`. Set it yourself with `--sample-id`. Leave out `--r2` for single-end reads.
 
-**Multi-sample with a CSV:**
+Several samples, with a samplesheet:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kcanakdag/skimflow/main/bootstrap_gwdg.sh \
     | bash -s -- --input my_samplesheet.csv
 ```
 
-Optional kraken2 decontamination. First put a kraken2 database on the cluster
-(see "Preparing a kraken2 database on GWDG" under Optional steps below), then
-point the run at it:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/kcanakdag/skimflow/main/bootstrap_gwdg.sh \
-    | bash -s -- --input my_samplesheet.csv --kraken2-db ~/.project/<projectid>/kraken2_db
-```
-
-If the repo is already cloned, run from inside the clone instead:
+If you already have the repo, run the launcher from inside it:
 
 ```bash
 cd ~/projects/skimflow
-./scripts/run_gwdg.sh \
-    --r1 /path/to/sample_R1.fastq.gz \
-    --r2 /path/to/sample_R2.fastq.gz \
+./scripts/run_gwdg.sh --r1 /path/to/sample_R1.fastq.gz --r2 /path/to/sample_R2.fastq.gz \
     --sample-id sample_name
 ```
 
-NHR users can add their partition to either command:
+For real data, add two flags. `--submit` runs the Nextflow head as a Slurm job, because the login node can kill a long-running head when it uses too much memory. `--prepull` downloads every container image once, inside a compute-node job, before the run starts.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/kcanakdag/skimflow/main/bootstrap_gwdg.sh \
-    | bash -s -- --partition standard96 --input my_samplesheet.csv
-```
+NHR users add their partition, for example `--partition standard96`. SCC users have only one CPU partition, `scc-cpu`. It allows 49 nodes at once across all SCC accounts, so jobs can sit in `PENDING` for a while. If the Nextflow head runs out of time while it waits, submit the same command again with `-- -resume`. Finished tasks are cached and do not run again.
 
-SCC users: `scc-cpu` is the only SCC CPU partition (`medium` was discontinued),
-and it shares a 49-node QOS cap across all SCC accounts. When it is full, jobs
-sit in `PENDING` until nodes free up; there is no other partition to move to.
-If the Nextflow head reaches its time limit while waiting, submit it again with
-`-- -resume`: finished tasks stay cached.
-
-For real data, add `--submit` so the Nextflow head runs as an sbatch job on a
-compute node (the login node's memory cap can kill a long-running head), and
-`--prepull` to pull every container image once inside a compute-node job before
-the run starts.
-
-Optional: copy the example environment file for repeated settings such as
-`GUROBI_LIC`, `KRAKEN2_DB`, `MITOS2_REFDIR`, or proxy settings:
+Settings you use every time, such as `GUROBI_LIC` or `KRAKEN2_DB`, can go in a `.env` file:
 
 ```bash
 cp .env.example .env
 $EDITOR .env
-set -a
-source .env
-set +a
+set -a; source .env; set +a
 ```
 
-Use `--gurobi-lic /path/to/gurobi.lic` if your licence is not at
-`~/gurobi.lic`. Use `--skip-respect` to run without RESPECT/Gurobi. Use
-`./scripts/run_gwdg.sh --help` for all options.
+`./scripts/run_gwdg.sh --help` lists every option.
 
-## Input options
+## Samplesheet
 
-For a single sample, point at the FASTQs directly with `--r1` / `--r2` (the GWDG quick-start above shows this). No samplesheet required.
-
-For multiple samples, use a CSV with one row per sample:
+For one sample, `--r1` and `--r2` are enough. For several samples, write a CSV with one row per sample:
 
 ```
 sample_id,fastq_1,fastq_2,species_id,expected_genome_size_bp
 demo,test_data/demo_R1.fastq.gz,test_data/demo_R2.fastq.gz,Bostrychus_sinensis,1000000000
 ```
 
-- Empty `fastq_2` → single-end mode.
-- `species_id` is optional; it labels the harvested gene FASTAs and phylogeny tree tips and defaults to `sample_id` when blank.
-- `expected_genome_size_bp` is optional; if set, it appears alongside RESPECT's data-derived estimate in the MultiQC report as a sanity check.
-- `sample_id` may only contain letters, digits, `_` and `-` (`[A-Za-z0-9_-]`), since it names output files; ids must be unique.
-- Relative paths are resolved against the repo root, not the CSV's directory. Absolute paths, `~/` paths and URLs (`https://`, `s3://`, ...) are used as-is.
-- For a long-read sample, give the row a `long_reads` column (and optional `lr_type`) instead of `fastq_1`/`fastq_2`; see Optional steps below.
-- `mito_seed` is optional: a FASTA from a close relative (same genus or closer; a COX1 barcode is enough) that GetOrganelle uses instead of its default seeds. Blank falls back to the sample's records in `--mito_seed_library`, then `--mito_seed`, then the defaults. See "Mitogenome seeds" below.
+- `sample_id` names the output files. It may contain only letters, digits, `_` and `-`, and each one must be unique.
+- Leave `fastq_2` empty for single-end reads.
+- `species_id` is optional. It labels the gene FASTAs and the tree tips. When it is blank, the sample id is used.
+- `expected_genome_size_bp` is optional. If you give it, the report shows it next to RESPECT's estimate so you can compare the two.
+- `mito_seed` is an optional column. It points to a FASTA that GetOrganelle starts from instead of its default seeds. See [Mitogenome seeds](#mitogenome-seeds).
+- A long-read row has a `long_reads` column, and optionally `lr_type`, instead of `fastq_1` and `fastq_2`.
 
-Working example: `assets/samplesheet_test.csv`.
+Relative paths are read from the repo root, not from the folder the CSV is in. Absolute paths, `~/` paths and URLs are used as they are.
 
-## Common flags
+`assets/samplesheet_test.csv` is a working example.
 
-The GWDG launcher uses shell-style flag names (`--sample-id`). Raw Nextflow
-commands use the parameter names from `nextflow.config` (`--sample_id`).
-Everything after `--` in `./scripts/run_gwdg.sh ... -- ...` is passed directly
-to Nextflow, so use the Nextflow spelling there.
+## Flags
+
+The GWDG launcher spells flags with dashes (`--sample-id`). Nextflow itself uses underscores (`--sample_id`). Anything after `--` in a `run_gwdg.sh` command goes straight to Nextflow, so use the underscore spelling there.
 
 | GWDG launcher | Nextflow | Meaning |
 | --- | --- | --- |
 | `--r1 PATH` | `--r1 PATH` | R1 FASTQ for one short-read sample. |
-| `--r2 PATH` | `--r2 PATH` | R2 FASTQ; omit for single-end reads. |
+| `--r2 PATH` | `--r2 PATH` | R2 FASTQ. Leave out for single-end reads. |
 | `--input CSV` | `--input CSV` | Samplesheet for one or more samples. |
-| `--sample-id NAME` | `--sample_id NAME` | Sample name for direct `--r1` or `--long-reads` runs. |
-| `--species NAME` | `--species NAME` | Species label for direct runs. |
-| `--expected-size BP` | `--expected_size BP` | Expected genome size shown beside RESPECT's estimate. |
-| `--mito-seed FASTA` | `--mito_seed FASTA` | GetOrganelle seed for direct runs and samplesheet rows without `mito_seed`. |
-| `--mito-seed-library FASTA` | `--mito_seed_library FASTA` | Multi-species seed FASTA (e.g. COX1 per species); each sample uses the records named after its species, sample id or genus. |
-| `--long-reads PATH` | `--long_reads PATH` | One long-read FASTQ; skips RESPECT and GetOrganelle. |
-| `--lr-type nanopore|pacbio` | `--lr_type nanopore|pacbio` | Long-read technology for Flye mode selection. |
-| `--kraken2-db DIR` | `--kraken2_db DIR` | Enable Kraken2 decontamination for short reads. |
-| `--mitos2-refdir DIR` | `--mitos2_refdir DIR` | Use an existing MITOS2 reference-data directory. |
-| `--skip-respect` | `--skip_respect true` | Skip RESPECT and Gurobi. |
-| `--gurobi-lic PATH` | `GUROBI_LIC=/path/to/gurobi.lic` | Use a Gurobi licence outside `~/gurobi.lic`. |
+| `--sample-id NAME` | `--sample_id NAME` | Sample name for a direct `--r1` or `--long-reads` run. |
+| `--species NAME` | `--species NAME` | Species label for a direct run. |
+| `--expected-size BP` | `--expected_size BP` | Expected genome size, shown next to RESPECT's estimate. |
+| `--mito-seed FASTA` | `--mito_seed FASTA` | GetOrganelle seed for direct runs and for rows without their own `mito_seed`. |
+| `--mito-seed-library FASTA` | `--mito_seed_library FASTA` | One FASTA with seeds for many species. Each sample picks the records that match its name. |
+| `--long-reads PATH` | `--long_reads PATH` | One long-read FASTQ. Skips RESPECT and GetOrganelle. |
+| `--lr-type nanopore\|pacbio` | `--lr_type nanopore\|pacbio` | Long-read technology. Sets the Flye mode. |
+| `--kraken2-db DIR` | `--kraken2_db DIR` | Turns on kraken2 decontamination of short reads. |
+| `--mitos2-refdir DIR` | `--mitos2_refdir DIR` | Use MITOS2 reference data you already have. |
+| `--skip-respect` | `--skip_respect true` | Skip RESPECT, so no Gurobi licence is needed. |
+| `--gurobi-lic PATH` | `GUROBI_LIC=PATH` | Gurobi licence somewhere other than `~/gurobi.lic`. |
 
-GWDG-only launcher flags:
-
-| Flag | Meaning |
-| --- | --- |
-| `--partition NAME` | Slurm partition, default `scc-cpu` (the only SCC CPU partition); `standard96` / `standard96s` for NHR. |
-| `--account ID` | Slurm account override; usually unnecessary. |
-| `--filesystem NAME` | Workspace filesystem, default `ceph-ssd`. |
-| `--workspace-name NAME` | Workspace name, default `genome-skim`. |
-| `--workspace-days N` | Initial workspace duration, default `30`. |
-| `--submit` | Run the Nextflow head as an sbatch job (log: `$GWDG_WORKSPACE/head-<jobid>.out`), then exit. |
-| `--prepull` | Pull all pipeline images into the Apptainer cache inside a compute-node job first. |
-
-Common Nextflow-only overrides:
+Flags that only the GWDG launcher has:
 
 | Flag | Meaning |
 | --- | --- |
-| `--outdir DIR` | Results directory, default `results/` in the repo; under `-profile gwdg` it defaults to `$GWDG_WORKSPACE/results`. |
-| `--save_trimmed_reads` | Publish fastp's trimmed FASTQs under `read_qc/`; off by default (large intermediates). |
-| `--respect_container IMAGE` | RESPECT image or `.sif` path, default `local/respect:0.2`. |
-| `--respect_strict true` | Fail the RESPECT task when it reports no estimate (NA); by default it warns and continues. |
-| `--respect_max_forks N` | RESPECT tasks at once, default 2: the academic Gurobi WLS licence refuses a third session. |
-| `--respect_licence_retries N` | Times a task waits 5 min and retries after Gurobi refused a session, default 6. |
-| `--busco_lineage NAME` | BUSCO lineage, default `metazoa_odb10`; e.g. `lophotrochozoa_odb12` for an annelid-focused set. |
-| `--busco_db DIR` | Existing BUSCO download directory. |
-| `--organelle_type NAME` | GetOrganelle target, default `animal_mt`. |
-| `--organelle_db DIR` | Existing GetOrganelle database directory. |
-| `--mito_self_seed false` | Do not seed GetOrganelle from the sample's own assembly; default `true`. |
-| `--mito_seed_ref FAA` | Protein queries for self-seeding, default `assets/mito_pcg_annelida.faa`. |
-| `--mito_seed_gencode N` | Genetic code for the self-seed search, default `5` (`2` for vertebrates). |
-| `--mito_keep_all_reads false` | Let GetOrganelle subsample reads to its estimated target coverage; default `true` (keep all reads). |
-| `--mitoz_clade NAME` | MitoZ clade, default `Annelida-segmented-worms`. |
-| `--mitoz_genetic_code N` | MitoZ mitochondrial genetic code, default `5`. |
-| `--mitos2_genetic_code N` | MITOS2 mitochondrial genetic code, default `5`. |
-| `--mitos2_refseqver NAME` | MITOS2 reference database version, default `refseq89m`. |
-| `--mitos2_extra_args STR` | Extra flags passed to `runmitos`, default `--noplots`. |
-| `--mitogenome_topology auto|linear|circular` | Topology hint for MitoZ/MITOS2, default `auto`. |
-| `--flye_mode FLAG` | Override Flye mode, e.g. `--nano-raw` or `--pacbio-hifi`. |
-| `--filtlong_min_length N` | Filtlong minimum read length, default `1000`. |
-| `--filtlong_keep_percent N` | Filtlong retained-read percentage, default `90`. |
-| `--megahit_preset NAME` | MEGAHIT preset, default `meta-sensitive`. |
-| `--skip_phylo` | Skip the MAFFT/trimAl/IQ-TREE phylogeny stage. |
-| `--phylo_gene_trees false` | Build only the mitochondrial supermatrix trees, not the per-gene trees; default `true`. |
-| `--phylo_min_taxa_per_gene N` | Drop a gene aligned in fewer than N samples, default `4`. |
-| `--skip_usco` | Skip the nuclear BUSCO (USCO) tree. |
-| `--usco_min_genes N` | Leave samples with fewer than N complete single-copy BUSCO genes out of the nuclear tree, default `50`. |
-| `--usco_min_occupancy F` | Keep a BUSCO gene found in at least this fraction of the remaining samples (and in at least `--phylo_min_taxa_per_gene` of them), default `0.5`. |
-| `--usco_gene_trees` | Also build a tree per BUSCO gene, default `false` (independent of `--phylo_gene_trees`). |
-| `--markers_dir DIR` | Build only the nuclear tree from the `markers/` folder of a finished run; with `--input`, only the sheet's samples. |
-| `--mafft_args STR` | MAFFT flags, default `--auto`. |
-| `--trimal_mode NAME` | trimAl method (`automated1`, `gappyout`, `strict`, ...), default `automated1`. |
-| `--iqtree_bootstrap N` | IQ-TREE UFBoot replicates, default `1000`. |
-| `--iqtree_alrt N` | IQ-TREE SH-aLRT replicates, default `1000`. |
-| `--iqtree_seed N` | IQ-TREE random seed (`-seed`), default `12345`. Thread count is fixed to the task's CPUs so re-runs give identical trees and support values. |
+| `--partition NAME` | Slurm partition. Default `scc-cpu`; NHR users set `standard96` or `standard96s`. |
+| `--account ID` | Slurm account. Usually not needed. |
+| `--filesystem NAME` | Workspace filesystem. Default `ceph-ssd`. |
+| `--workspace-name NAME` | Workspace name. Default `genome-skim`. |
+| `--workspace-days N` | How long the workspace lives at first. Default 30 days. |
+| `--submit` | Run the Nextflow head as a Slurm job and exit. Its log is `$GWDG_WORKSPACE/head-<jobid>.out`. |
+| `--prepull` | Download all container images in a compute-node job before the run. |
+
+Nextflow parameters you are most likely to change:
+
+| Flag | Meaning |
+| --- | --- |
+| `--outdir DIR` | Where results go. Default `results/` in the repo, or `$GWDG_WORKSPACE/results` on GWDG. |
+| `--save_trimmed_reads` | Also keep fastp's trimmed FASTQs. Off by default because they are large. |
+| `--respect_container IMAGE` | RESPECT image or `.sif` file. Default `local/respect:0.2`. |
+| `--respect_strict true` | Fail when RESPECT gives no estimate. By default it warns and carries on. |
+| `--respect_max_forks N` | RESPECT tasks at the same time. Default 2, because the academic licence refuses a third session. |
+| `--respect_licence_retries N` | How often a task waits 5 minutes and retries after Gurobi refused it. Default 6. |
+| `--busco_lineage NAME` | BUSCO lineage. Default `metazoa_odb10`; `lophotrochozoa_odb12` suits annelids. |
+| `--busco_db DIR` | BUSCO download you already have. |
+| `--organelle_type NAME` | GetOrganelle target. Default `animal_mt`. |
+| `--organelle_db DIR` | GetOrganelle database you already have. |
+| `--mito_self_seed false` | Do not search the sample's own assembly for a seed. On by default. |
+| `--mito_seed_ref FAA` | Proteins used in that search. Default `assets/mito_pcg_annelida.faa`. |
+| `--mito_seed_gencode N` | Genetic code for that search. Default 5; use 2 for vertebrates. |
+| `--mito_keep_all_reads false` | Let GetOrganelle drop reads to reach its target coverage. By default it keeps all reads. |
+| `--mitoz_clade NAME` | MitoZ clade. Default `Annelida-segmented-worms`. |
+| `--mitoz_genetic_code N` | MitoZ genetic code. Default 5. |
+| `--mitos2_genetic_code N` | MITOS2 genetic code. Default 5. |
+| `--mitos2_refseqver NAME` | MITOS2 reference version. Default `refseq89m`. |
+| `--mitos2_extra_args STR` | Extra flags for `runmitos`. Default `--noplots`. |
+| `--mitogenome_topology auto\|linear\|circular` | Topology hint for MitoZ and MITOS2. Default `auto`. |
+| `--flye_mode FLAG` | Flye mode, for example `--nano-raw` or `--pacbio-hifi`. |
+| `--filtlong_min_length N` | Shortest long read Filtlong keeps. Default 1000. |
+| `--filtlong_keep_percent N` | Share of long reads Filtlong keeps. Default 90. |
+| `--megahit_preset NAME` | MEGAHIT preset. Default `meta-sensitive`. |
+| `--skip_phylo` | Build no trees. |
+| `--phylo_gene_trees false` | Build only the combined mitochondrial trees, not one per gene. |
+| `--phylo_min_taxa_per_gene N` | Leave out genes found in fewer than N samples. Default 4. |
+| `--skip_usco` | Skip the nuclear BUSCO tree. |
+| `--usco_min_genes N` | Leave out samples with fewer than N complete single-copy BUSCO genes. Default 50. |
+| `--usco_min_occupancy F` | Keep a BUSCO gene only if at least this share of samples has it. Default 0.5. |
+| `--usco_gene_trees` | Also build one tree per BUSCO gene. Off by default. |
+| `--markers_dir DIR` | Build only the nuclear tree, from the `markers/` folder of a finished run. |
+| `--mafft_args STR` | MAFFT flags. Default `--auto`. |
+| `--trimal_mode NAME` | trimAl method, such as `automated1` (default), `gappyout` or `strict`. |
+| `--iqtree_bootstrap N` | IQ-TREE ultrafast bootstrap replicates. Default 1000. |
+| `--iqtree_alrt N` | IQ-TREE SH-aLRT replicates. Default 1000. |
+| `--iqtree_seed N` | IQ-TREE random seed. Default 12345. The thread count is fixed too, so a re-run gives the same trees. |
 
 ## Optional steps
 
-### Long-read assembly (Flye)
+### Long reads
 
-A sample is either short-read or long-read, never both. Long-read samples run
-Filtlong then Flye and are scored by BUSCO; they do NOT run RESPECT genome-size
-estimation or GetOrganelle mitogenome extraction (those are Illumina k-mer
-tools).
-
-Single long-read sample:
+A sample has either short reads or long reads, never both. Long reads go through Filtlong and Flye, and BUSCO scores the result. RESPECT and GetOrganelle work on Illumina k-mers, so long-read samples skip them.
 
 ```bash
 nextflow run . -profile podman --long_reads reads.fastq.gz --lr_type nanopore
 ```
 
-`--lr_type` is `nanopore` (default) or `pacbio`. By default nanopore uses Flye's
-`--nano-hq` (recommended for Guppy5+ / R10 chemistry) and pacbio uses
-`--pacbio-raw`. Override with `--flye_mode '--nano-raw'` (legacy chemistry) or
-`--flye_mode '--pacbio-hifi'` (HiFi reads).
+`--lr_type` is `nanopore` (the default) or `pacbio`. Nanopore reads use Flye's `--nano-hq` mode, which fits current chemistry. PacBio reads use `--pacbio-raw`. For older nanopore data, set `--flye_mode '--nano-raw'`; for HiFi reads, set `--flye_mode '--pacbio-hifi'`.
 
-In a samplesheet, give a row a `long_reads` column (and optional `lr_type`)
-instead of `fastq_1`/`fastq_2`. Short and long rows can coexist in one sheet;
-each is routed to the right assembler and both feed BUSCO.
+Short-read and long-read rows can share one samplesheet. Each row goes to the right assembler.
 
-### Decontamination (kraken2)
+### Removing contamination with kraken2
 
-Short-read only, opt-in. Classify reads against a kraken2 DB and keep the
-unclassified reads (the target) as the clean set feeding MEGAHIT, RESPECT, and
-GetOrganelle:
+This step is off unless you give a kraken2 database. kraken2 classifies the short reads against the database. The reads it cannot classify are kept as the clean set, and everything downstream uses them.
 
 ```bash
 nextflow run . -profile podman --input my.csv --kraken2_db /path/to/k2_db
 ```
 
-When decontam is on, RESPECT runs on the decontaminated read set; keeping
-unclassified reads can slightly shift the k-mer spectrum (small for animal
-targets against a microbial-heavy DB such as PlusPFP). kraken2 loads the whole
-DB into RAM (~17 to 20 GB for the 16 GB index), so the assigned node needs that
-much free memory; `scc-cpu` and `standard96` both have plenty.
+RESPECT then sees the cleaned reads, which can shift its k-mer counts slightly. For animal samples checked against a mostly microbial database the shift is small. kraken2 loads the whole database into memory, about 17 to 20 GB for the 16 GB index. GWDG nodes have enough.
 
-#### Preparing a kraken2 database on GWDG
-
-A kraken2 database is a directory of large index files. Workspaces are
-temporary and meant for active job data, so keep the database in permanent
-project storage instead (it resolves via `~/.project/<projectid>/`). Download a
-prebuilt index once from a login node, which has internet access:
+**Getting a database on GWDG.** Workspaces expire, so keep the database in your permanent project storage under `~/.project/<projectid>/`. Download a prebuilt index once from a login node, which has internet access:
 
 ```bash
 mkdir -p ~/.project/<projectid>/kraken2_db
 cd ~/.project/<projectid>/kraken2_db
-# copy a current download link from https://benlangmead.github.io/aws-indexes/k2
+# take a current link from https://benlangmead.github.io/aws-indexes/k2
 wget https://genome-idx.s3.amazonaws.com/kraken/k2_standard_16gb_YYYYMMDD.tar.gz
 tar -xzf k2_standard_16gb_*.tar.gz && rm k2_standard_16gb_*.tar.gz
 ```
 
-The capped Standard 16 GB index is a good default; PlusPF / PlusPFP add fungi,
-protozoa, and plasmids at the cost of size and RAM. Once the directory holds the
-`hash.k2d`, `opts.k2d`, and `taxo.k2d` files, point runs at it with
-`--kraken2-db ~/.project/<projectid>/kraken2_db`, or set `KRAKEN2_DB` in `.env`
-so every run picks it up without repeating the flag.
+The Standard 16 GB index is a good default. PlusPF and PlusPFP also cover fungi, protozoa and plasmids, but they are bigger and need more memory. When the folder holds `hash.k2d`, `opts.k2d` and `taxo.k2d`, pass `--kraken2-db ~/.project/<projectid>/kraken2_db`. You can also set `KRAKEN2_DB` in `.env` and stop repeating the flag.
 
-### Mitogenome annotation (MitoZ / MITOS2)
+### Mitogenome annotation for other groups
 
-When GetOrganelle produces a mitogenome FASTA, skimflow annotates it with both
-MitoZ and MITOS2. The defaults fit the thesis taxa (Syllidae, annelids): MitoZ
-clade `Annelida-segmented-worms`, invertebrate mitochondrial genetic code `5`,
-and MITOS2 `refseq89m`. Valid MitoZ clades are `Chordata`, `Arthropoda`,
-`Echinodermata`, `Annelida-segmented-worms`, `Bryozoa`, `Mollusca`,
-`Nematoda`, `Nemertea-ribbon-worms` and `Porifera-sponges`.
+The annotation defaults fit annelids, the thesis taxa. MitoZ uses the `Annelida-segmented-worms` clade, both tools use genetic code 5, and MITOS2 uses `refseq89m`. MitoZ also knows `Chordata`, `Arthropoda`, `Echinodermata`, `Bryozoa`, `Mollusca`, `Nematoda`, `Nemertea-ribbon-worms` and `Porifera-sponges`.
 
-For vertebrates, override the clade and genetic code:
+For vertebrates, change the clade and the genetic code:
 
 ```bash
 nextflow run . -profile podman --input my.csv \
-    --mitoz_clade Chordata \
-    --mitoz_genetic_code 2 \
-    --mitos2_genetic_code 2
+    --mitoz_clade Chordata --mitoz_genetic_code 2 --mitos2_genetic_code 2
 ```
 
-MITOS2 reference data is downloaded automatically on the first run. To use an
-existing copy, point `--mitos2_refdir` at a directory containing entries such
-as `refseq89m/`.
-
-On GWDG, pass overrides as extra Nextflow arguments after `--`:
+On GWDG, put the same flags after `--`:
 
 ```bash
 ./scripts/run_gwdg.sh --input my.csv -- \
-    --mitoz_clade Chordata \
-    --mitoz_genetic_code 2 \
-    --mitos2_genetic_code 2
+    --mitoz_clade Chordata --mitoz_genetic_code 2 --mitos2_genetic_code 2
 ```
 
-### Phylogenetics (MAFFT / trimAl / IQ-TREE)
+MITOS2 downloads its reference data on the first run. To reuse a copy, point `--mitos2_refdir` at a folder that contains `refseq89m/`.
 
-The harvested per-gene FASTAs feed a phylogenetics stage that runs by default
-(disable with `--skip_phylo`). Each gene is aligned with MAFFT and trimmed with
-trimAl on its own (whole-mitogenome alignment is avoided because gene order
-varies across annelids and the control region is unalignable), then the trimmed
-alignments are concatenated into a partitioned supermatrix and a maximum-
-likelihood species tree is built with IQ-TREE (ModelFinder per partition,
-`-B` ultrafast bootstrap, `-alrt` SH-aLRT). Both sequence types run: nucleotide
-(13 PCG + 2 rRNA) and amino acid (13 PCG). Per-gene trees are also built unless
-`--phylo_gene_trees false`.
+### Trees
 
-A third tree uses nuclear genes: the complete single-copy BUSCO genes (USCOs)
-that the BUSCO step already found. Their protein sequences are pulled out of
-each sample's BUSCO folder. Samples with fewer than `--usco_min_genes` (default
-50) such genes are left out: they would add mostly gaps to the supermatrix. A
-gene is kept if it was found in at least `--usco_min_occupancy` (default 0.5)
-of the remaining samples, and in at least `--phylo_min_taxa_per_gene` (default
-4) of them. The kept genes run through MAFFT, trimAl and IQ-TREE as an
-amino-acid supermatrix (`phylogeny/usco/`). With genome skims of about 1x, few
-samples reach 50 complete genes, so expect this tree only from deeper data
-(roughly 3x and more). Disable it with `--skip_usco`.
+Tree building runs by default. Turn it off with `--skip_phylo`.
 
-To add the nuclear tree to a run that has already finished, point
-`--markers_dir` at its `markers/` folder; only the tree is built:
+Each mitochondrial gene is aligned with MAFFT and trimmed with trimAl on its own. Whole mitogenomes are not aligned, because gene order differs between annelids and the control region cannot be aligned. The trimmed genes are then joined into one partitioned alignment, and IQ-TREE builds a maximum-likelihood tree from it. This runs twice: once on nucleotides, with the 13 protein-coding genes and 2 rRNAs, and once on the amino acids of the 13 protein-coding genes. IQ-TREE also builds a tree for each gene unless you set `--phylo_gene_trees false`.
+
+A third tree uses nuclear genes. BUSCO already finds complete single-copy genes in each assembly, and skimflow takes their protein sequences from the BUSCO output. A sample needs at least 50 such genes to take part (`--usco_min_genes`), because with fewer it would add mostly gaps. A gene is kept if at least half of the remaining samples have it (`--usco_min_occupancy`), and at least four of them. These genes go through the same MAFFT, trimAl and IQ-TREE steps, and the tree lands in `phylogeny/usco/`. At about 1x coverage few samples reach 50 genes, so expect this tree from deeper data of roughly 3x or more. Turn it off with `--skip_usco`.
+
+To add the nuclear tree to a run that has already finished, point `--markers_dir` at its `markers/` folder. Only the tree is built:
 
 ```bash
 nextflow run . -profile gwdg --markers_dir old_run/results/markers \
     --input old_samplesheet.csv --outdir results_usco
 ```
 
-The stage is fail-soft: any tree with fewer than four taxa is skipped rather
-than aborting the run, so small or low-coverage batches still complete. Open the
-resulting `.treefile` in FigTree or iTOL. Common overrides:
+A tree with fewer than four taxa is skipped and the run goes on. Small or shallow batches therefore still finish. The trees are unrooted, so root them on an outgroup when you read them in FigTree or iTOL.
 
-```bash
-nextflow run . -profile podman --input my.csv \
-    --trimal_mode gappyout \
-    --iqtree_bootstrap 1000 \
-    --phylo_min_taxa_per_gene 4
+## Mitogenome seeds
+
+GetOrganelle starts from reads that map to a seed sequence and grows the assembly outward from them. Its default animal seeds are far from many invertebrates at the DNA level. For the pilargid worms in the test set they pick up no real mitochondrial reads at all. For *Synelmis*, none of 9,483 seed reads map to its own published mitogenome, although the skim has about 40x mitochondrial coverage. GetOrganelle then estimates coverage from nuclear reads, throws most reads away to match that estimate, and fails.
+
+skimflow works around this in four ways.
+
+1. **It keeps all reads.** GetOrganelle is told not to subsample, so a wrong coverage estimate cannot throw away the mitochondrial reads. Turn this off with `--mito_keep_all_reads false`.
+2. **You can give a seed per sample.** Put a FASTA in the `mito_seed` column, or pass `--mito_seed` for all samples. The seed must come from the same genus or closer, because reads of one pilargid genus map at 0% to the mitogenome of another. A COX1 barcode of the specimen or a close relative is enough. The test sheet seeds the three pilargids with COX1 only (`assets/mito_seeds/`).
+3. **You can give a seed library.** This is one FASTA with a record per species, for example COX1 for a whole family. A sample without its own seed uses the records named after its `species_id`. If none match, it tries its `sample_id`, and then every record of its genus. Matching ignores case and treats spaces and underscores alike, so `Syllis okadai` matches `>Syllis_okadai`. Gaps in aligned FASTAs are removed.
+4. **Otherwise it finds a seed in the sample's own assembly.** This is on by default (`--mito_self_seed`). A step called `FIND_SEED` searches the sample's MEGAHIT contigs with the 13 mitochondrial proteins of eight annelids (`assets/mito_pcg_annelida.faa`). It drops hits with a stop codon, which are likely nuclear copies, and hits covering less than 30% of the protein. Mitochondrial contigs are much deeper than nuclear ones, and a contaminant's mitogenome is usually shallower than the sample's own. So the deepest clean contig anchors the seed. Other clean contigs join it if they reach at least a fifth of its depth (`--mito_seed_depth_frac`) and add a gene the seed lacks. This follows the seed extraction Mateo developed for the syllid skims. Samples that seed themselves wait for MEGAHIT before GetOrganelle starts.
+
+If none of these gives a seed, GetOrganelle uses its defaults.
+
+The report shows which seed each sample used, in the `Seed` column of the "Mitogenome assembly" table. The value is `default`, `custom:<file>`, `library:<records>` or `self:own_assembly`. The "Mitogenome seed search" table lists the contigs, depths and rejected hits for each self-seeded sample.
+
+## Output
+
+Results go to `--outdir`. That is `results/` in the repo, or `$GWDG_WORKSPACE/results` on GWDG.
+
+```
+results/
+├── read_qc/                 fastp reports, plus trimmed reads with --save_trimmed_reads
+├── decontam/<sample>/       kraken2 clean reads and report, with --kraken2_db
+├── genome_size/<sample>/    RESPECT estimates and log
+├── long_read_qc/<sample>/   Filtlong-filtered long reads
+├── assembly/<sample>/       MEGAHIT or Flye contigs, assembly_stats.tsv and the assembler log
+├── mitogenome/<sample>/     GetOrganelle mitogenome and log
+├── mitogenome_annotation/   MitoZ and MITOS2 output, plus the shared MITOS2 reference data
+├── genes/                   one FASTA per mitochondrial gene across samples, and occupancy.tsv
+├── usco/                    nuclear BUSCO genes per sample and per gene
+├── phylogeny/{nt,aa,usco}/  alignments, gene trees, combined alignment and species tree
+├── markers/<sample>/        BUSCO results
+├── summary/                 skimflow_metrics.csv
+├── report/                  multiqc_report.html
+├── pipeline_report.html     Nextflow resource report
+├── pipeline_timeline.html   Nextflow timeline
+└── pipeline_trace.txt       CPU, memory and time per task
 ```
 
-### Benchmark: check your installation
+### Mitogenome
 
-`benchmarks/run_benchmark.sh` runs the pipeline on five public annelid skims
-whose mitogenomes are on GenBank, and prints PASS or FAIL for each check. Use it
-after installing skimflow on a new machine, or after changing a tool version,
-to see whether the results are still the same.
+`mitogenome/<sample>/<sample>.mito.fasta` is the assembled mitogenome, and it is what MitoZ and MITOS2 annotate. Every short-read sample also gets `<sample>.mito.log.txt`. If the FASTA is missing, read that log. Usually there were too few mitochondrial reads, or GetOrganelle could not settle on one assembly.
+
+`mitogenome/getorganelle_db/` is GetOrganelle's downloaded database. It is shared by all samples.
+
+The annotations are in `mitogenome_annotation/mitoz/<sample>/` and `mitogenome_annotation/mitos2/<sample>/`. MITOS2 writes `<sample>.mitos2.gff` and `<sample>.mitos2.bed`. Each tool also writes a log and a status file. `mitogenome_annotation/mitos2_refdata/` is the downloaded MITOS2 reference data.
+
+### Genes
+
+After MITOS2 annotates a sample, skimflow cuts out its 13 protein-coding genes and its two rRNAs, `16S` and `12S`. It pools each gene across samples into one file. Trees need this layout, and the genes stay useful when a mitogenome is too fragmented to use as a whole.
+
+- `genes/nt/<GENE>.fasta` holds the DNA of one gene, with a record for each sample that has it. Records are named by species. When two samples share a species, the sample id is added to keep the names unique.
+- `genes/aa/<GENE>.faa` holds the protein of each protein-coding gene.
+- `genes/occupancy.tsv` is a table of genes by samples. Each cell is the gene's length in that sample, or 0 when it is missing. The report shows the same table as "Mito gene occupancy".
+- `genes/per_sample/<sample>/` keeps each sample's genes before pooling.
+
+A sample that MITOS2 could not annotate adds no genes, and the run goes on. With near-empty test data `occupancy.tsv` may hold only a header.
+
+### Trees
+
+`phylogeny/` has one folder per sequence type: `nt/` and `aa/` for mitochondrial genes, `usco/` for nuclear BUSCO genes. In each:
+
+- `alignments/<GENE>.aln.fasta` is the MAFFT alignment. `<GENE>.mafft.log` names the strategy MAFFT picked, which you need for a methods section.
+- `trimmed/<GENE>.trimmed.fasta` is the trimmed alignment. If trimAl failed on a gene, `<GENE>.trim_fallback.txt` says so and the untrimmed alignment is used.
+- `gene_trees/<GENE>.treefile` is the tree for one gene. A gene with fewer than four taxa gets `<GENE>.skipped.txt` instead.
+- `supermatrix.fasta` and `partitions.nex` are the combined alignment and its gene boundaries. `concat_stats.tsv` gives the number of taxa, genes and sites.
+- `<type>_species.treefile` is the species tree from the combined alignment.
+- `<type>.phylo_mqc.tsv` and `<type>_tree_mqc.html` feed the tree sections of the report.
+
+### Metrics table
+
+`summary/skimflow_metrics.csv` has one row per sample. It joins read counts and quality from fastp, RESPECT's genome size and coverage, assembly statistics, mitogenome length, annotation counts, the number of genes recovered and BUSCO scores. A step that was skipped or failed leaves its columns empty. The report shows part of this table as "skimflow per-sample metrics".
+
+## Checking an installation
+
+### Benchmark
+
+`benchmarks/run_benchmark.sh` runs the pipeline on five public annelid skims whose mitogenomes are on GenBank. It prints PASS or FAIL for each check. Run it on a new machine, or after you change a tool version.
 
 ```bash
 benchmarks/run_benchmark.sh --engine podman      # or docker, apptainer
-# on GWDG, inside an sbatch job:
+# on GWDG, inside a Slurm job:
 benchmarks/run_benchmark.sh --engine apptainer --profile gwdg --outdir "$(ws_find genome-skim)/benchmark"
 ```
 
 The script:
 
-1. downloads the test reads (`assets/test_manifest.tsv`) into `test_data/`,
-   skipping files that are already there;
-2. runs the pipeline on `benchmarks/samplesheet_benchmark.csv`, which gives no
-   seeds, so every mitogenome comes from self-seeding;
-3. compares each mitogenome with its GenBank record
-   (`benchmarks/validate_mitogenomes.py`, blastn in a container);
-4. checks the numbers against `benchmarks/expected.tsv` (reference coverage,
-   identity, MITOS2 gene count, number of pieces, length ratio) and the species
-   trees against `benchmarks/expected_splits.tsv`
-   (`benchmarks/check_benchmark.py`).
+1. downloads the test reads into `test_data/`, skipping files it already has;
+2. runs the pipeline with no seeds, so every mitogenome comes from self-seeding;
+3. compares each mitogenome with its GenBank record using blastn;
+4. checks coverage, identity, gene count, number of pieces and length against `benchmarks/expected.tsv`, and the trees against `benchmarks/expected_splits.tsv`.
 
-The exit code is 0 only when every check passes. The report is in
-`<outdir>/benchmark_checks.txt` and the per-sample comparison in
-`<outdir>/validation.tsv` (default outdir `results_benchmark/`). RESPECT is
-skipped automatically when no Gurobi licence is found; the checks do not need
-it. The thresholds are set a little below the values of the reference run, so
-small differences between machines still pass but a lost gene or a broken
-assembly fails.
+It exits with 0 only when every check passes. The report is `<outdir>/benchmark_checks.txt`, and the per-sample comparison is `<outdir>/validation.tsv`. The default outdir is `results_benchmark/`. Without a Gurobi licence RESPECT is skipped, which the checks do not need. The thresholds sit a little below the reference run. Small differences between machines pass, but a lost gene or a broken assembly fails.
 
-### Coverage-titration benchmark
+### Coverage titration
 
-`benchmarks/run_titration.sh` down-samples one high-coverage sample to a ladder
-of target coverages (rasusa, several seeds each), runs the full pipeline at
-every level, and collects each level's `summary/skimflow_metrics.csv` row into
-one `titration.csv`. Use it to find the minimum skim depth for reliable
-mitogenome / gene recovery. It is a standalone helper (not a Nextflow entry) and
-runs rasusa inside the chosen container engine:
+`benchmarks/run_titration.sh` answers the question of how much sequencing is enough. It takes one deep sample and down-samples it with rasusa to a ladder of coverages, with several random seeds per level. It runs the pipeline at every level and collects the metrics rows into one `titration.csv`.
 
 ```bash
 benchmarks/run_titration.sh \
@@ -425,260 +377,58 @@ benchmarks/run_titration.sh \
     -- -resume
 ```
 
-Pass `--organelle-db` / `--busco-db` (and `-- -resume`) so the reference
-databases are not re-downloaded for every level. `titration.csv` records both
-`requested_cov` and the `achieved_cov` rasusa reached; a level above the input's
-depth is flagged with a WARN. A failed level is warned about and skipped. On
-GWDG, run the script inside an sbatch job with `--engine apptainer --profile gwdg
---outdir $(ws_find genome-skim)/titration`. `benchmarks/run_titration.sh --help`
-lists all options.
+Pass the two database folders and `-- -resume`, or every level downloads the databases again. `--genome-size` is the sample's RESPECT estimate or a published value. `titration.csv` records both the coverage you asked for and the coverage rasusa reached. A level deeper than the input gets a warning, and a level that fails is skipped. On GWDG, run it inside a Slurm job with `--engine apptainer --profile gwdg --outdir $(ws_find genome-skim)/titration`.
 
-The input is a single high-coverage sample of your own; `--genome-size` is its
-RESPECT estimate or a literature value. The thesis titration used the first
-1,000,000 read pairs (taken with `head`, so no seed) of the Bleidorn lab's
-*Proceraea misakiensis* (Pmisa) skim files `Pmisa_R{1,2}.cleaned.fastq.gz`, with
-`--genome-size 1200000000`. These reads are not public and are not in the repo.
+The thesis titration used the first million read pairs of the Bleidorn lab's *Proceraea misakiensis* skim (`Pmisa_R{1,2}.cleaned.fastq.gz`), taken with `head`, with `--genome-size 1200000000`. These reads are not public and not in the repo.
 
-## Output layout
+### Unit tests
 
-Everything lands under `--outdir`: `results/` in the repo by default, or
-`$GWDG_WORKSPACE/results` under `-profile gwdg` (falling back to `./results`
-only if `GWDG_WORKSPACE` is unset).
+The helper scripts in `bin/` have unit tests that need only the Python standard library:
 
+```bash
+python3 -m unittest discover -s tests -t .
 ```
-results/
-├── read_qc/                 fastp JSON + HTML (trimmed reads only with --save_trimmed_reads)
-├── decontam/<sample>/       kraken2 cleaned reads + report (when --kraken2_db is set)
-├── genome_size/<sample>/    RESPECT estimates + respect_run.log
-├── long_read_qc/<sample>/   Filtlong-filtered reads (long-read samples)
-├── assembly/<sample>/       MEGAHIT (short) or Flye (long) contigs + assembly_stats.tsv,
-│                            plus <sample>.megahit.log or <sample>.flye_info.txt
-├── mitogenome/<sample>/     GetOrganelle FASTA + log (short-read samples)
-├── mitogenome_annotation/   MitoZ / MITOS2 annotation outputs + mitos2_refdata/ (shared)
-├── genes/                   per-gene mito multi-FASTAs pooled across samples + occupancy matrix
-├── usco/                    nuclear BUSCO genes per sample, per-gene protein FASTAs, occupancy
-├── phylogeny/{nt,aa,usco}/  per-gene alignments/trims, gene trees, supermatrix, species tree,
-│                            <type>.phylo_mqc.tsv + <type>_tree_mqc.html (report figure)
-├── markers/<sample>/<sample>_busco/  BUSCO short_summary, run_<lineage>/full_table.tsv, details.tar.gz
-├── summary/                 skimflow_metrics.csv (one row per sample, all stages)
-├── report/                  multiqc_report.html + multiqc_report_data/
-├── pipeline_report.html     Nextflow execution report (resources per task)
-├── pipeline_timeline.html   Nextflow timeline (shows the parallel fan-out)
-└── pipeline_trace.txt       Nextflow trace (per-task CPU/RAM/wall-clock; feeds benchmarking)
-```
-
-GetOrganelle mitogenome output is:
-
-- `results/mitogenome/<sample>/<sample>.mito.fasta` when GetOrganelle produced
-  a mitochondrial `path_sequence` FASTA. This is the mitogenome sequence that
-  MitoZ and MITOS2 annotate downstream.
-- `results/mitogenome/<sample>/<sample>.mito.log.txt` for every attempted
-  short-read sample. If no `<sample>.mito.fasta` is present, check this log; it
-  usually means there were too few mitochondrial reads or GetOrganelle could not
-  resolve a confident assembly.
-- `results/mitogenome/getorganelle_db/` is the downloaded GetOrganelle
-  seed/label database, shared by samples. It is not a sample result.
-
-Long-read samples do not run GetOrganelle in this pipeline.
-
-### Mitogenome seeds
-
-GetOrganelle starts from reads that bowtie2 maps to a seed FASTA, then extends
-them into an assembly graph. Its default `animal_mt` seeds are far from many
-invertebrates at the nucleotide level. On the Pilargidae in the test set they
-recruit no true mitochondrial reads (0 of 9,483 seed reads for *Synelmis* map to
-its own published mitogenome), even though the skims carry about 40x mito
-coverage. GetOrganelle then takes its coverage estimate from nuclear hits
-(950x to 2471x), drops most reads to meet that target, and fails.
-
-Two settings address this:
-
-- All reads are kept by default (`--reduce-reads-for-coverage inf
-  --max-reads inf`; turn off with `--mito_keep_all_reads false`), so a wrong
-  estimate cannot discard the mitochondrial reads.
-- A per-sample `mito_seed` (samplesheet column or `--mito_seed`) replaces the
-  default seeds. It must come from the same genus or closer: reads of one
-  pilargid genus map at 0% to another genus's mitogenome. A COX1 barcode of the
-  specimen or a congener is the usual choice. The test sheet seeds the three
-  pilargids with COX1 only (`assets/mito_seeds/`).
-- A seed library (`--mito_seed_library`) saves writing one seed file per
-  sample: one FASTA with a record per species, e.g. a COX1 set for a whole
-  family. Each sample without its own `mito_seed` uses the records whose name
-  matches its `species_id`, else its `sample_id`, else every record of the
-  same genus (the first word of `species_id`). Names are compared without
-  case, with spaces and underscores treated alike (`Syllis okadai` matches
-  `>Syllis_okadai`). Samples with no match fall back to `--mito_seed` or the
-  default seeds. Aligned FASTAs work too: gap characters are removed.
-- Samples that still have no seed are self-seeded (on by default; turn off
-  with `--mito_self_seed false`). `FIND_SEED` searches the sample's own MEGAHIT
-  contigs with the 13 mitochondrial proteins of eight annelids
-  (`assets/mito_pcg_annelida.faa`, tblastn under `--mito_seed_gencode`,
-  default 5). Hits with a stop codon (likely NUMTs) or covering less than 30%
-  of the protein are dropped. Mitochondrial contigs are far deeper than
-  nuclear ones, and a contaminant's mitogenome is usually shallower than the
-  sample's own, so the deepest clean contig anchors the choice: every clean
-  contig with at least `--mito_seed_depth_frac` (0.2) of its depth becomes
-  part of the seed, but only if it adds a gene the seed does not have yet (a
-  contig that only repeats genes is a second mitogenome or a nuclear copy).
-  The approach follows the seed extraction Mateo developed
-  for the syllid skims. If nothing is found, the default seeds are used.
-  Self-seeded samples wait for MEGAHIT before GetOrganelle starts.
-
-The seed used per sample is listed in the `Seed` column of the
-"Mitogenome assembly" table in the report: `default`, `custom:<file>` or
-`library:<records>` or `self:own_assembly`; the "Mitogenome seed search"
-table lists the contigs, depths and rejected hits of every self-seeded
-sample.
-
-Annotation output is:
-
-- `results/mitogenome_annotation/mitoz/<sample>/` for MitoZ outputs, including
-  `<sample>.mitoz.log.txt` and `<sample>.mitoz.status.txt`.
-- `results/mitogenome_annotation/mitos2/<sample>/` for MITOS2 outputs,
-  including `<sample>.mitos2.gff`, `<sample>.mitos2.bed`,
-  `<sample>.mitos2.log.txt`, and `<sample>.mitos2.status.txt` when produced.
-- `results/mitogenome_annotation/mitos2_refdata/` is the downloaded MITOS2
-  reference data (skipped when `--mitos2_refdir` is set), shared by samples. It
-  is not a sample result.
-- `results/report/multiqc_report.html` includes mitogenome assembly and
-  annotation summary tables.
-
-### Per-gene mitochondrial harvest
-
-After MITOS2 annotates each sample, skimflow harvests the individual
-mitochondrial genes (13 protein-coding genes plus the `16S` and `12S` rRNAs)
-and pools them across every sample into one multi-FASTA per gene. This is the
-input shape phylogenetics wants, and it stays useful even when a full
-mitogenome assembly is too fragmentary to use directly.
-
-- `results/genes/nt/<GENE>.fasta` is the nucleotide alignment input for one
-  gene, with one record per sample that has it (e.g. `COX1.fasta` holds every
-  species' COX1). Records are labelled by species; when two samples share a
-  species label the sample id is appended to keep headers unique.
-- `results/genes/aa/<GENE>.faa` is the matching amino-acid file for each
-  protein-coding gene (no file for the rRNAs).
-- `results/genes/occupancy.tsv` is the gene-by-sample matrix: the harvested
-  nucleotide length per gene per sample (`0` where a gene is absent), with
-  `species` and `flags` columns alongside. The MultiQC report shows the same
-  matrix as its "Mito gene occupancy" section, there rendering absent genes as
-  blank cells.
-- `results/genes/per_sample/<sample>/` keeps each sample's own harvested gene
-  FASTAs and occupancy row before pooling.
-
-Harvest runs per sample with `errorStrategy 'ignore'`, so a sample MITOS2 could
-not annotate simply contributes nothing rather than aborting the batch. With
-near-zero-coverage test data no genes are harvested and the aggregator still
-emits a header-only `occupancy.tsv`; real data is where this step produces
-sequence.
-
-### Phylogeny output
-
-Under `results/phylogeny/`, one subtree per sequence type (`nt/`, `aa/` and
-`usco/` for the nuclear BUSCO genes):
-
-- `<type>/alignments/<GENE>.aln.fasta` and `<type>/trimmed/<GENE>.trimmed.fasta`
-  are the MAFFT alignment and trimAl-trimmed alignment for each gene.
-  `<type>/alignments/<GENE>.mafft.log` is MAFFT's stderr, which names the
-  strategy `--auto` chose (e.g. FFT-NS-2 or L-INS-i) for the methods section.
-  `<type>/trimmed/<GENE>.trim_fallback.txt` appears when trimAl failed on a
-  gene and its untrimmed alignment was used instead.
-- `<type>/gene_trees/<GENE>.treefile` is the per-gene ML tree (with `.iqtree`
-  report and `.contree`); a gene with fewer than four taxa gets a
-  `<GENE>.skipped.txt` instead.
-- `<type>/supermatrix.fasta` and `<type>/partitions.nex` are the concatenated
-  alignment and its per-gene partition file; `<type>/concat_stats.tsv` records
-  taxa/genes/length.
-- `<type>/<type>_species.treefile` is the partitioned supermatrix species tree
-  (with `.contree`, `.iqtree`, and run log). Open it in FigTree or iTOL. Trees
-  are unrooted; root them on an outgroup when you read them.
-- `<type>/<type>.phylo_mqc.tsv` (tree status, taxa, genes, length) and
-  `<type>/<type>_tree_mqc.html` (the rendered species tree) are the MultiQC
-  custom-content sections for the report.
-
-### Per-sample metrics
-
-`results/summary/skimflow_metrics.csv` has one row per sample joining read
-counts and %Q30 (fastp), RESPECT genome size + coverage, assembly contig stats
-(n contigs, total bp, N50), mitogenome length, MitoZ / MITOS2 feature counts,
-number of target genes recovered, and BUSCO C/S/D/F/M. A stage that was skipped
-or produced no result leaves its columns blank. A curated subset of the same
-table appears in the MultiQC report as the "skimflow per-sample metrics"
-section.
 
 ## Tools
 
 | Step | Tool |
 | --- | --- |
 | Read QC | fastp |
-| Decontamination (optional) | kraken2 |
-| Genome size + coverage | RESPECT (Sarmashghi et al. 2021, PLOS Comput Biol); needs a Gurobi licence |
+| Decontamination, optional | kraken2 |
+| Genome size and coverage | RESPECT (Sarmashghi et al. 2021, PLOS Comput Biol), needs a Gurobi licence |
 | Short-read assembly | MEGAHIT |
-| Long-read QC + assembly | Filtlong + Flye |
+| Long-read QC and assembly | Filtlong, Flye |
 | Mitogenome | GetOrganelle |
-| Mitogenome annotation | MitoZ / MITOS2 |
-| Per-gene mito harvest | MITOS2-annotation parser (bundled scripts) |
-| Alignment + trimming | MAFFT + trimAl |
-| Phylogenetics | IQ-TREE (supermatrix + per-gene; mito nt + aa, nuclear BUSCO aa) |
-| Markers | BUSCO |
+| Mitogenome annotation | MitoZ, MITOS2 |
+| Gene extraction | scripts in `bin/` |
+| Alignment and trimming | MAFFT, trimAl |
+| Trees | IQ-TREE |
+| Nuclear markers | BUSCO |
 | Report | MultiQC |
 
-All steps run in containers (Podman / Docker / Apptainer). No conda required at runtime.
+Every step runs in a container under Podman, Docker or Apptainer. Conda is not needed.
 
-### Design decisions vs the brief
+### Changes from the original brief
 
-The original brief named a slightly different tool set. The changes:
-
-- **MEGAHIT instead of SPAdes.** MEGAHIT needs much less memory and time on
-  skims of genomes up to about 1 Gbp, which matters on shared GWDG nodes. The
-  preset is a parameter (`--megahit_preset`, default `meta-sensitive`).
-- **No separate KMC step.** RESPECT counts k-mers itself with Jellyfish, so a
-  second k-mer counter adds nothing.
-- **No FastQC.** fastp writes its own HTML/JSON QC reports, and MultiQC
-  collects them.
-- **No BLAST+.** BUSCO (nuclear completeness) plus MitoZ/MITOS2 annotation
-  (mitochondrial genes) cover the marker step.
-- **fastp runs with its defaults** (fastp 1.3.3: automatic adapter detection,
-  quality and length filtering at the tool's default thresholds); no trimming
-  options are set by the pipeline.
+- **MEGAHIT instead of SPAdes.** MEGAHIT needs much less memory and time on skims of genomes up to about 1 Gbp. That matters on shared cluster nodes.
+- **No separate KMC step.** RESPECT counts k-mers itself with Jellyfish.
+- **No FastQC.** fastp writes its own QC reports, and MultiQC collects them.
+- **No BLAST+ marker search.** BUSCO covers nuclear genes, and MitoZ and MITOS2 cover mitochondrial genes.
+- **fastp runs with its defaults.** It finds adapters itself and filters by quality and length at its own thresholds.
 
 ### Limitations
 
-- `MARKERS` runs BUSCO 6.0.0 in genome mode against `metazoa_odb10` (OrthoDB
-  v10, created 2024-01-08, 954 BUSCOs) as an assembly-completeness QC; its
-  complete single-copy genes also feed the nuclear tree.
-  `--busco_lineage lophotrochozoa_odb12` is available for an annelid-focused
-  set; use one lineage for every sample in a comparison.
-- Per-BUSCO sequences and the hmmer/miniprot output are packed into
-  `results/markers/<id>/<id>_busco/run_<lineage>/details.tar.gz` (about 1,500
-  small files per sample would otherwise count against HPC file-count quotas).
-  The complete single-copy protein sequences in it feed the nuclear BUSCO tree
-  (`phylogeny/usco/`), so keep it if you want to rebuild that tree with
-  `--markers_dir`.
-- Nuclear rDNA (18S/28S) extraction and BLAST+ searches are not implemented.
+- BUSCO 6.0.0 runs against `metazoa_odb10` by default. Use `--busco_lineage lophotrochozoa_odb12` for annelids, and keep one lineage for every sample you compare.
+- BUSCO's per-gene files are packed into `markers/<id>/<id>_busco/run_<lineage>/details.tar.gz`, because about 1,500 small files per sample would eat into cluster file-count quotas. The nuclear tree is built from this archive, so keep it if you want to rebuild the tree with `--markers_dir`.
+- Nuclear rDNA (18S, 28S) is not extracted.
 - Trees are unrooted.
-- Without a close `mito_seed`, GetOrganelle's default seeds can miss the
-  mitogenome of divergent taxa even at good mito coverage (see "Mitogenome
-  seeds"). A seed taken from a published mitogenome of the same species makes
-  that sample's assembly reference-guided at the recruitment step.
-- The supermatrix keeps a gene only if it was aligned in at least
-  `--phylo_min_taxa_per_gene` samples (default 4); dropped genes are logged.
-
-## Testing
-
-The helper scripts under `bin/` have unit tests (stdlib only):
-
-```bash
-python3 -m unittest discover -s tests -t .
-```
-
-The pipeline itself is checked end to end by the benchmark
-(`benchmarks/run_benchmark.sh`, see above), which runs the test data and
-compares the mitogenomes and trees with known answers.
+- Without a close seed, GetOrganelle can miss the mitogenome of divergent taxa even at good coverage. See [Mitogenome seeds](#mitogenome-seeds). A seed from a published mitogenome of the same species makes that sample's assembly partly reference-guided.
+- A gene found in fewer than four samples is left out of the combined tree, and the log says which.
 
 ## License
 
-MIT. See `LICENSE` if added.
+MIT. The `LICENSE` file has not been added yet.
 
 ## Citation
 
-If skimflow is useful for your work, please cite the underlying tools and link this repository.
+If skimflow helps your work, please cite the tools it runs and link this repository.
